@@ -229,7 +229,9 @@ test('both shells reject late attachment replies after switching session or host
     vm.runInContext(source.slice(start, end), context)
     const pending = context.chatImageAttachment('a'.repeat(64), 'S')
     valid = false; state.current = 'OTHER'; resolve({ data: 'AAAA' })
-    await assert.rejects(pending, /stale image/); assert.equal(calls[0][0], 'session.attachment'); assert.equal(calls[0][1].sessionId, 'S'); assert.equal(calls[0][1].attachment.attachmentId, 'a'.repeat(64))
+    await assert.rejects(pending, /stale image/); assert.equal(calls[0][0], 'session.attachment'); assert.equal(calls[0][1].sessionId, 'S')
+    // DSH validates the top-level attachmentId; the nested reference alone is rejected.
+    assert.equal(calls[0][1].attachmentId, 'a'.repeat(64)); assert.equal(calls[0][1].attachment.attachmentId, 'a'.repeat(64))
     await assert.rejects(context.chatImageAttachment('a'.repeat(64), 'S'), /stale image/); assert.equal(calls.length, 1)
   }
 })

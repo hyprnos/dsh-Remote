@@ -3199,8 +3199,9 @@ async function chatImageAttachment(attachment, sessionId) {
   if (!sessionId || sessionId !== state.current || !connection.valid()) throw new Error('stale image')
   const ref = typeof attachment === 'string' ? { attachmentId: attachment } : attachment
   if (!ref || !/^(?:sha256:)?[a-f0-9]{64}$/.test(String(ref.attachmentId || ''))) throw new Error('invalid image attachment')
-  // DSH modern RPC validates the whole attachment reference, not only its id.
-  const payload = { sessionId, attachment: {
+  // The generated session/attachment request validates a top-level attachmentId;
+  // the whole reference still travels for hosts that validate it as well.
+  const payload = { sessionId, attachmentId: ref.attachmentId, attachment: {
     attachmentId: ref.attachmentId,
     ...(ref.mediaType === undefined ? {} : { mediaType: ref.mediaType }),
     ...(ref.bytes === undefined ? {} : { bytes: ref.bytes }),

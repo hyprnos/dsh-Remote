@@ -135,3 +135,20 @@ test('DSH 0.2: removed subagent list reads durable projections and preserves dia
   const old = await context.translateModernRpc('subagent.list', { parentSessionId: 'parent' }, 'old-list')
   assert.equal(old.result.value.entries[0].id, 'old', 'old generated Hosts retain their own catalog semantics')
 })
+
+test('DSH 0.2: a client that only nests the attachment reference still reads the image', async () => {
+  const { context } = bridge(), requests = []
+  context.callUpstreamRemote = async (endpoint, args) => {
+    requests.push({ endpoint, args })
+    return { status: 200, body: { result: { ok: true, value: { attachment: { attachmentId: args.request.attachmentId }, data: 'AAAA' } } } }
+  }
+  const nested = await context.translateModernRpc('session.attachment', { sessionId: 's', attachment: { attachmentId: 'sha256:' + 'a'.repeat(64), mediaType: 'image/webp', bytes: 110102 } }, 'old-client')
+  assert.equal(requests[0].endpoint, 'session/attachment')
+  assert.equal(requests[0].args.request.attachmentId, 'sha256:' + 'a'.repeat(64), 'the host validates a top-level attachmentId')
+  assert.equal(requests[0].args.request.sessionId, 's')
+  assert.equal(nested.result.ok, true)
+  await context.translateModernRpc('session.attachment', { sessionId: 's', attachmentId: 'b'.repeat(64) }, 'new-client')
+  assert.equal(requests[1].args.request.attachmentId, 'b'.repeat(64), 'a modern payload keeps its own identity')
+  await context.translateModernRpc('session.attachment', { sessionId: 's' }, 'no-ref')
+  assert.equal(requests[2].args.request.attachmentId, undefined, 'a missing reference stays missing so the host reports it')
+})

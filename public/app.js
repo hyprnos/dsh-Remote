@@ -5074,8 +5074,9 @@ async function chatImageAttachment(attachment, sessionId) {
   if (!sessionId || sessionId !== state.current || !connection.valid()) throw new Error('stale image')
   const ref = typeof attachment === 'string' ? { attachmentId: attachment } : attachment
   if (!ref || !/^(?:sha256:)?[a-f0-9]{64}$/.test(String(ref.attachmentId || ''))) throw new Error('invalid image attachment')
-  // DSH 现代 RPC 会校验整个附件引用（媒体类型/尺寸/字节数），只传 attachmentId 会被拒绝。
-  const payload = { sessionId, attachment: {
+  // DSH 的 session/attachment 线协议在顶层校验 attachmentId；完整引用一并带上，
+  // 兼容会校验媒体类型/尺寸/字节数的宿主（多余字段不参与校验）。
+  const payload = { sessionId, attachmentId: ref.attachmentId, attachment: {
     attachmentId: ref.attachmentId,
     ...(ref.mediaType === undefined ? {} : { mediaType: ref.mediaType }),
     ...(ref.bytes === undefined ? {} : { bytes: ref.bytes }),
@@ -5123,8 +5124,9 @@ async function saveChatImage(ref) {
       // reach the device-local WebView origin).
       const target = new URL((connection.server || '') + '/remote/api/session-file', location.href)
       target.searchParams.set('sessionId', ref.sessionId || state.current || '')
-      // The plugin validates bare 64-hex ids; some upstream refs carry a sha256: prefix.
-      target.searchParams.set('attachmentId', String(ref.attachmentId).replace(/^sha256:/, ''))
+      // The id travels verbatim: DSH ids are `sha256:<hex>` and the plugin normalizes
+      // both forms, so a stripped id would only hide which object was requested.
+      target.searchParams.set('attachmentId', String(ref.attachmentId))
       url = target.href
     } else {
       const request = chatImageRequest(ref.path)

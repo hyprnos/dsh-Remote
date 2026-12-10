@@ -3915,10 +3915,16 @@ async function translateModernRpc(method, payload, rpcId, strictReceipt = false)
     const verb = method.slice('session.'.length)
     if (!['search', 'create', 'selectModel', 'rename', 'fork', 'prompt', 'attachment', 'updateQueue', 'cancel'].includes(verb)) return legacyFallback('no generated RPC adapter')
     endpoint = 'session/' + verb
-    const request = verb === 'prompt' && !payload.requestId
+    let request = verb === 'prompt' && !payload.requestId
       ? { ...payload, requestId: crypto.randomUUID() }
       : payload
-    args = verb === 'search' ? { request } : { request }
+    // 旧客户端把附件引用整块放在 attachment 里，宿主只认顶层 attachmentId；
+    // 缺顶层字段时补上，已装的手机端不升级也能取到缓存里的图片。
+    if (verb === 'attachment' && request && typeof request === 'object' && request.attachmentId === undefined
+      && typeof request.attachment?.attachmentId === 'string' && request.attachment.attachmentId) {
+      request = { ...request, attachmentId: request.attachment.attachmentId }
+    }
+    args = { request }
   } else if (method.startsWith('workspace.')) {
     const verb = method.slice('workspace.'.length)
     if (!['create', 'rename', 'delete', 'insertBefore', 'insertSessionBefore', 'archiveSession'].includes(verb)) return legacyFallback('no generated RPC adapter')
