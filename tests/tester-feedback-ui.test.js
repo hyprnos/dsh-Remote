@@ -13,7 +13,7 @@ test('Android back closes dialogs and settings subpages before returning home, a
     document:{querySelector:()=>dialog,querySelectorAll:()=>[],body:{classList:{contains:()=>inSession}}},
     showSettingsHome:()=>{hidden.delete('settings-home');calls.push('settings')},
     showView:id=>{hidden.delete(id);hidden.add('view-settings');calls.push(id)},closeSession:()=>calls.push('session'),state:{fs:{}}}
-  vm.runInNewContext(section(mobile,'function bindNativeBack('),ctx);ctx.bindNativeBack()
+  vm.runInNewContext(section(mobile,'function bindNativeBack(')+'\n'+section(mobile,'function handleAppBack('),ctx);ctx.bindNativeBack()
   dialog={close:()=>{calls.push('dialog');dialog=null}};back();assert.deepEqual(calls,['dialog'])
   let imageOpen=true
   ctx.window={DshImagePreview:{isOpen:()=>imageOpen,close:()=>{imageOpen=false;calls.push('image')}}}

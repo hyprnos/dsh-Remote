@@ -42,7 +42,12 @@
     "dsh",
     "bundle",
     "remote-control",
-    "mobile"
+    "mobile",
+    "android",
+    "webui",
+    "remote-approvals",
+    "file-transfer",
+    "self-hosted"
   ],
   "license": "MIT",
   "homepage": "https://github.com/hyprnos/dsh-Remote",

@@ -65,6 +65,20 @@ function publicKey(value) {
 }
 const digest = value => crypto.createHash('sha256').update(value).digest('hex')
 const live = (grant, now = Date.now()) => grant && !grant.revokedAt && grant.expiresAt > now
+const isEarlyTest = grant => grant?.displayPlan === 'early-test' && !grant.plan
+const RENEW_WINDOW = 7 * 86400000
+const reserved = (row, now) => row.status === 'submitted' || row.status === 'draft' && row.reservedUntil > now
+const holdsSlot = (grant, now) => !grant.revokedAt && (live(grant, now) || grant.plan === 'sponsor-basic' && now <= grant.expiresAt + RENEW_WINDOW)
+function occupiedSlots(state, now) {
+  const occupied = new Set(state.grants.filter(grant => holdsSlot(grant, now)).map(grant => grant.id))
+  let newDrafts = 0
+  for (const row of state.sponsorship?.applications || []) {
+    if (!reserved(row, now)) continue
+    if (row.renewalGrantId) occupied.add(row.renewalGrantId)
+    else newDrafts++
+  }
+  return occupied.size + newDrafts
+}
 const signingText = (nonce, id, role, session = '', e2ee) => Buffer.from(JSON.stringify(
   e2ee ? ['dsh-relay-e2ee-v1', nonce, id, role, session, e2ee.routeTokenHash, e2ee.policy, ...(e2ee.allowPlain === undefined ? [] : [e2ee.allowPlain]), ...(e2ee.devices === undefined ? [] : [e2ee.devices.map(d => [d.id, d.routeTokenHash, d.expiresAt])])] : ['dsh-relay-v1', nonce, id, role, session]))
 function issueInState(state, { label = '', domain, expiresAt, plan } = {}) {
@@ -119,8 +133,7 @@ class Registry {
     const expires = Number(expiresAt)
     if (!Number.isFinite(expires) || expires <= Date.now() || expires > Date.now() + 90 * 86400000) throw fault('INVALID_EXPIRY')
     return this.change(state => {
-      const reserved = (state.sponsorship?.applications || []).filter(a => a.status === 'submitted' || a.status === 'draft' && a.reservedUntil > Date.now()).length
-      if (state.grants.filter(g => live(g)).length + reserved >= state.maxUsers) throw fault('PILOT_FULL', 409)
+      if (occupiedSlots(state, Date.now()) >= state.maxUsers) throw fault('PILOT_FULL', 409)
       const { code, grant } = issueInState(state, { label, domain, expiresAt: expires })
       return { code, grant: this.view(grant) }
     })
@@ -144,13 +157,14 @@ class Registry {
       if (!live(grant) || !crypto.timingSafeEqual(Buffer.from(grant.codeHash, 'hex'), Buffer.from(digest(code), 'hex'))) throw fault('INVALID_AUTHORIZATION', 403)
       if (grant.publicKey && grant.publicKey !== normalized) throw fault('HOST_ALREADY_BOUND', 409)
       grant.publicKey = normalized
-      return { grantId: grant.id, domain: grant.domain, expiresAt: grant.expiresAt, publicUrl: `https://${grant.domain}`, ...(grant.plan === 'sponsor-basic' ? { quotaPeriod: 'month', monthlyLimitBytes: 5_000_000_000, fileTransfer: false } : { dailyLimitBytes: 5_000_000_000 }), timezone: 'Asia/Shanghai', transport: 'https-upgrade', tunnelOrigin: state.origin, tunnelHost: state.tunnelHost, tunnelPort: state.tunnelPort }
+      const display = isEarlyTest(grant) ? { displayPlan: 'early-test' } : {}
+      return { grantId: grant.id, domain: grant.domain, expiresAt: grant.expiresAt, publicUrl: `https://${grant.domain}`, ...display, ...(grant.plan === 'sponsor-basic' ? { quotaPeriod: 'month', monthlyLimitBytes: 5_000_000_000, fileTransfer: false } : { dailyLimitBytes: 5_000_000_000 }), timezone: 'Asia/Shanghai', transport: 'https-upgrade', tunnelOrigin: state.origin, tunnelHost: state.tunnelHost, tunnelPort: state.tunnelPort }
     })
   }
   get(id) { return this.read().grants.find(g => g.id === id) }
 }
 
-module.exports = { Registry, fault, hostname, publicKey, digest, live, signingText, issueInState }
+module.exports = { Registry, fault, hostname, publicKey, digest, live, isEarlyTest, signingText, issueInState, occupiedSlots, reserved, holdsSlot, RENEW_WINDOW }
 },
 "./wire.cjs": function(require, module, exports) {
 'use strict'
@@ -183,7 +197,9 @@ function line(socket, timeout = 10000) {
 function send(socket, value) { if (!socket.destroyed) socket.write(JSON.stringify(value) + '\n') }
 function link(left, right) {
   left.on('error', () => right.destroy()); right.on('error', () => left.destroy())
-  left.once('close', () => right.destroy()); right.once('close', () => left.destroy())
+  // pipe() ends the destination after EOF. Let its queued writes drain before closing.
+  left.once('close', () => { if (!left.readableEnded) right.destroy() })
+  right.once('close', () => { if (!right.readableEnded) left.destroy() })
   left.pipe(right); right.pipe(left)
   left.resume(); right.resume()
 }
@@ -313,12 +329,14 @@ class RelayClient extends EventEmitter {
       context = { socket, session: accepted.session, sockets: new Set([socket]), pending: 0, closing: false, retryTimer: null }
       this.context = context; this.failures = 0
       if (this.e2ee && accepted.e2ee !== true) throw fault('E2EE_BROKER_UNSUPPORTED')
+      if (accepted.authorization) this.emit('authorization', accepted.authorization)
       if (accepted.usage) this.emit('usage', accepted.usage)
       this.emit('status', 'online'); this.refill(context)
       while (this.running && !context.closing) {
         const message = await line(socket, 65000)
         if (message.type === 'usage') { this.emit('usage', message.usage); continue }
         if (message.type !== 'ping') throw fault('INVALID_CONTROL_MESSAGE')
+        if (message.authorization) this.emit('authorization', message.authorization)
         if (message.usage) this.emit('usage', message.usage)
         send(socket, { type: 'pong' })
       }
@@ -372,8 +390,9 @@ class RelayClient extends EventEmitter {
       local.once('connect', () => clearTimeout(connectTimer))
       local.once('close', () => clearTimeout(connectTimer))
       // A work channel is single-use. Failed writes are never replayed.
+      const closed = [remote, local].map(socket => new Promise(resolve => socket.once('close', resolve)))
       link(remote, local)
-      await new Promise(resolve => remote.once('close', resolve))
+      await Promise.all(closed)
     } catch (error) {
       failed = true
       if (error.code === 'AUTHORIZATION_INACTIVE') { this.stop(); this.emit('status', 'authorization-inactive') }
@@ -801,7 +820,8 @@ class E2eeEndpoint {
       const body = this.policy === 'sponsor-basic' ? await basicBody(req) : null
       if (res.destroyed || req.aborted) { release(); return }
       request = this.request(req, false)
-      req.once('aborted', () => request.destroy()); res.once('close', () => request.destroy())
+      req.once('aborted', () => request.destroy())
+      res.once('close', () => { if (!res.writableFinished) request.destroy() })
       request.on('error', fail)
       request.on('response', response => {
         if (res.destroyed) return response.destroy()
@@ -999,6 +1019,7 @@ class RelayHost {
     else if (config?.enabled && this.daily?.unavailable) phase = 'quota-unavailable'
     return { supported: true, enabled: !!config?.enabled, configured: !!config, phase,
       publicUrl: config?.publicUrl || '', expiresAt: config?.expiresAt || null,
+      ...(config?.displayPlan === 'early-test' ? { displayPlan: 'early-test' } : {}),
       fingerprint: config?.fingerprint || '', daily: this.daily, usageUpdatedAt: this.updatedAt,
       quotaPending: !!config?.enabled && !this.daily, error: this.error,
       quotaPeriod: config?.quotaPeriod || 'day', fileTransfer: config?.fileTransfer !== false,
@@ -1044,6 +1065,17 @@ class RelayHost {
     const client = new RelayClient({ ...this.config, gateway: this.gateway, privateKey: fs.readFileSync(this.keyFile), ca: this.ca, e2ee })
     this.client = client; this.phase = 'connecting'; this.error = ''
     client.on('status', status => { if (this.client === client) this.phase = status })
+    client.on('authorization', authorization => {
+      if (this.client !== client || this.config?.quotaPeriod === 'month' || authorization.displayPlan !== 'early-test') return
+      const { expiresAt } = authorization
+      if (!Number.isSafeInteger(expiresAt) || expiresAt <= Date.now() || expiresAt > 8.64e15) return
+      if (this.config.displayPlan !== 'early-test' || this.config.expiresAt !== expiresAt) {
+        try { this.save({ ...this.config, displayPlan: 'early-test', expiresAt }) }
+        catch { this.error = 'LOCAL_STATE_WRITE_FAILED'; return }
+      }
+      client.expiresAt = expiresAt
+      if (this.endpoint) this.endpoint.expiresAt = expiresAt
+    })
     client.on('usage', daily => {
       if (this.client !== client) return
       this.daily = daily; this.updatedAt = Date.now()
@@ -1727,6 +1759,7 @@ const CAPABILITIES = Object.freeze({
   eventPolling: 1,
   eventEpoch: 1,
   operations: 1,
+  sessionContinuation: 1,
   cloudRelay: 1,
   workspaceFiles: 2,
   fileInbox: 1,
@@ -2078,6 +2111,7 @@ function normalizeDeviceKey(value) {
   return {
     id,
     note: String(value.note || '').trim().slice(0, 40),
+    hostStateReadOnly: value.hostStateReadOnly === true,
     token: accessToken,
     createdAt: Number(value.createdAt) || Date.now(),
     updatedAt: Number(value.updatedAt) || Number(value.createdAt) || Date.now(),
@@ -2123,11 +2157,12 @@ function scheduleDeviceKeysSave() {
   deviceKeysSaveTimer.unref?.()
 }
 
-function createDeviceKey(note = '') {
+function createDeviceKey(note = '', hostStateReadOnly = false) {
   const now = Date.now()
   const record = {
     id: crypto.randomUUID?.() || crypto.randomBytes(16).toString('hex'),
     note: String(note || '').trim().slice(0, 40) || '新设备',
+    hostStateReadOnly,
     token: newAccessToken(),
     createdAt: now,
     updatedAt: now,
@@ -2223,7 +2258,7 @@ function authorized(req, url, options = {}) {
   if (deviceKeyState.enabled) {
     const record = findDeviceKeyByToken(presented)
     if (record) {
-      req.dshRemoteAuth = { type: 'device', id: record.id }
+      req.dshRemoteAuth = { type: 'device', id: record.id, hostStateReadOnly: record.hostStateReadOnly }
       rememberDeviceKeyUse(record, req)
       return true
     }
@@ -3601,22 +3636,45 @@ const modernState = {
   eventClientId: '',
   sessions: new Map(),
   sessionCursors: new Map(),
-  workspaces: { items: [], archivedSessionIds: [] },
+  workspaces: { items: [], archivedSessionIds: [], pinnedSessionIds: [] },
   pendingEvents: new Map(),
   assistantStreams: new Map(),
   sessionInterests: new Map(),
   followedSessions: new Set(),
 }
 
-async function callUpstreamRemote(endpoint, args, rpcId = crypto.randomUUID(), timeoutMs = UPSTREAM_REQUEST_TIMEOUT_MS) {
+// The fourth argument is polymorphic so both call families keep working:
+//  - a number sets a per-call timeout; only speech transcription legitimately
+//    outlives the shared 30s RPC budget (upload + decode + inference in one trip);
+//  - an AbortSignal is used as-is (modern session reads share one deadline);
+//  - an options bag may carry { timeoutMs, signal, redirect }.
+function upstreamRequestOptions(timeoutOrSignal) {
+  let timeoutMs = UPSTREAM_REQUEST_TIMEOUT_MS
+  let signal = null
+  let redirect = 'manual'
+  if (timeoutOrSignal && typeof timeoutOrSignal === 'object') {
+    if (typeof timeoutOrSignal.aborted === 'boolean') signal = timeoutOrSignal
+    else {
+      if (Number.isFinite(timeoutOrSignal.timeoutMs) && timeoutOrSignal.timeoutMs > 0) timeoutMs = timeoutOrSignal.timeoutMs
+      if (timeoutOrSignal.signal) signal = timeoutOrSignal.signal
+      if (timeoutOrSignal.redirect) redirect = timeoutOrSignal.redirect
+    }
+  } else {
+    const parsed = Number(timeoutOrSignal)
+    if (Number.isFinite(parsed) && parsed > 0) timeoutMs = parsed
+  }
+  return { signal: signal || AbortSignal.timeout(timeoutMs), redirect }
+}
+
+async function callUpstreamRemote(endpoint, args, rpcId = crypto.randomUUID(), timeoutOrSignal = UPSTREAM_REQUEST_TIMEOUT_MS) {
   const target = new URL('/api/' + endpoint, UPSTREAM)
+  const request = upstreamRequestOptions(timeoutOrSignal)
   const response = await fetch(target, {
     method: 'POST',
     headers: dshUpstreamHeaders({ 'content-type': 'application/json' }),
     body: JSON.stringify({ type: 'client-request', rpcId, method: endpoint, payload: { args } }),
-    // Per-call override: only speech transcription legitimately outlives the
-    // shared 30s RPC budget (upload + decode + inference in one round trip).
-    signal: AbortSignal.timeout(Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : UPSTREAM_REQUEST_TIMEOUT_MS),
+    signal: request.signal,
+    redirect: request.redirect,
   })
   const body = await response.json().catch(() => null)
   return { status: response.status, body }
@@ -3626,40 +3684,51 @@ async function detectUpstreamApiFlavor(force = false) {
   const fresh = Date.now() - upstreamApiFlavorCheckedAt < UPSTREAM_API_FLAVOR_RECHECK_MS
   if (!force && upstreamApiFlavor !== 'unknown' && fresh) return upstreamApiFlavor
   if (!force && upstreamApiFlavorProbe) return upstreamApiFlavorProbe
-  upstreamApiFlavorProbe = (async () => {
-    const previous = upstreamApiFlavor
+  const upstream = UPSTREAM
+  const task = (async () => {
     try {
-      const probe = await callUpstreamRemote('session/list', { _request: {} })
-      const detected = probe.status === 200
-        && probe.body?.result?.ok === true
-        && Array.isArray(probe.body?.result?.value?.items)
-        ? 'modern'
-        : ((probe.status === 404 || probe.status === 405 || (probe.status >= 200 && probe.status < 300)) ? 'legacy' : previous)
-      // A transient DSH restart or an authentication problem must not turn a known
-      // modern server into "legacy" and strand its live event stream.
-      if (detected !== 'unknown') upstreamApiFlavor = detected
-      upstreamApiFlavorCheckedAt = Date.now()
-      if (upstreamApiFlavor === 'modern' && probe.body?.result?.ok) {
+      const signal = AbortSignal.timeout(Math.min(2500, UPSTREAM_REQUEST_TIMEOUT_MS))
+      const probe = await callUpstreamRemote('session/list', { _request: {} }, undefined, signal)
+      let detected
+      if (isSessionListReply(probe.status, probe.body)) {
+        detected = 'modern'
+      } else if ([404, 405, 501].includes(probe.status) || (probe.status >= 200 && probe.status < 300)) {
+        // A missing slash route or an HTML response alone does not establish legacy support.
+        const raw = JSON.stringify({ type: 'client-request', rpcId: crypto.randomUUID(), method: 'session.list', payload: {} })
+        const legacy = await forwardLegacyRpc(new URL('/api/session.list', upstream), raw, false, signal)
+        if (isSessionListReply(legacy.status, parseRpcJson(legacy.raw))) detected = 'legacy'
+      }
+      if (UPSTREAM !== upstream) return upstreamApiFlavor
+      const previous = upstreamApiFlavor
+      if (detected) upstreamApiFlavor = detected
+      if (detected === 'modern') {
         updateModernSessions(probe.body.result.value?.items)
       }
       if (previous !== upstreamApiFlavor) {
-        upstreamApiFlavorChangedAt = upstreamApiFlavorCheckedAt
+        upstreamApiFlavorChangedAt = Date.now()
         recordCompatibility('protocol-switch', { from: previous, to: upstreamApiFlavor, status: probe.status })
         scheduleCompatibleCollectorRestart()
       }
     } catch (error) {
-      upstreamApiFlavorCheckedAt = Date.now()
       // 网络级失败（上游未启动/cookie 未就绪）不改变 flavor：
       // 把 unknown 定格成 legacy 会让新版 DSH 被永久当旧服务器探测，
       // events 双流从此连不上（websocket error 循环）。保持 unknown，
       // 下一轮 recheck 再探；已有明确 flavor 的也不因瞬断回退。
       recordCompatibility('protocol-probe-failed', { detail: error?.message || error })
     } finally {
-      upstreamApiFlavorProbe = null
+      if (upstreamApiFlavorProbe === task) {
+        upstreamApiFlavorCheckedAt = Date.now()
+        upstreamApiFlavorProbe = null
+      }
     }
     return upstreamApiFlavor
   })()
-  return upstreamApiFlavorProbe
+  upstreamApiFlavorProbe = task
+  return task
+}
+
+function isSessionListReply(status, body) {
+  return status === 200 && body?.result?.ok === true && Array.isArray(body.result.value?.items)
 }
 
 function updateModernSessions(items) {
@@ -3684,9 +3753,13 @@ function modernError(message, code = 'upstream-incompatible', details = {}) {
 
 function modernResponseNeedsLegacyFallback(response) {
   if (!response) return false
-  if ([404, 405, 501].includes(Number(response.status))) return true
+  const status = Number(response.status)
+  if (status >= 500 && status !== 501) return false
   const code = String(response.body?.result?.error?.code || response.body?.error?.code || response.body?.error || '').toLowerCase()
-  return ['method-unavailable', 'not-found', 'unsupported-method', 'unsupported_endpoint'].includes(code)
+  if (['method-unavailable', 'unsupported-method', 'unsupported_endpoint'].includes(code)) return true
+  // An RPC result (e.g. session/not-found) is a business response even if HTTP is 404.
+  if (typeof response.body?.result?.ok === 'boolean') return false
+  return [404, 405, 501].includes(status) || code === 'not-found'
 }
 
 function remoteFailureKind(response) {
@@ -3706,6 +3779,72 @@ function legacyHistoryValue(value, summary) {
     hasMore: !!value?.hasMore,
     ...(summary?.projections ? { projections: summary.projections } : {}),
   }
+}
+
+async function readModernSessionPage(request, rpcId, signal) {
+  const response = await callUpstreamRemote('session/events', { request }, rpcId, signal)
+  if (response.status === 401 || response.status === 403) return response
+  const missing = response.status === 404 && response.body?.result?.error?.code === 'gateway/method-unavailable'
+  return missing || modernResponseNeedsLegacyFallback(response)
+    ? callUpstreamRemote('session/page', { request }, rpcId, signal)
+    : response
+}
+
+function sessionHistoryAddress({ sessionId, parentSessionId, subagentMode }) {
+  return parentSessionId && typeof subagentMode === 'string'
+    ? { kind: 'subagent', parentSessionId, childSessionId: sessionId, mode: ['one-shot', 'continuable'].includes(subagentMode) ? subagentMode : 'unknown' }
+    : { kind: 'session', sessionId }
+}
+
+function imageReference(event, id) {
+  const data = event?.data
+  if (!data || !['user/message', 'assistant/message', 'tool/result'].includes(event.type)) return null
+  const content = data.message?.content ?? data.content
+  const image = block => block?.type === 'image' && block.attachment?.attachmentId === id
+  const found = Array.isArray(content) && content.find(image)
+  if (found) return found.attachment
+  if (event.type === 'assistant/message' && Array.isArray(data.stream)) {
+    return data.stream.find(record => record?.type === 'chunk' && record.chunk?.type === 'block-end' && image(record.chunk.block))?.chunk.block.attachment
+  }
+  return null
+}
+
+async function readModernSessionImage(payload, rpcId) {
+  const { sessionId } = payload
+  const attachmentId = payload.attachment?.attachmentId ?? payload.attachmentId
+  if (typeof sessionId !== 'string' || !sessionId || sessionId.length > 256 || typeof attachmentId !== 'string' || !/^(?:sha256:)?[a-f0-9]{64}$/.test(attachmentId)) {
+    return legacyEnvelope(rpcId, modernError('Invalid image reference.', 'session/attachment-invalid'))
+  }
+  // The new Host reads by store ID. Prove that this exact image occurs in the
+  // addressed history before using the Host cookie, for every Remote credential.
+  const signal = AbortSignal.timeout(UPSTREAM_REQUEST_TIMEOUT_MS)
+  const upstream = UPSTREAM
+  const projection = await callUpstreamRemote('session/projections', { request: { sessionId } }, rpcId, signal)
+  const baseline = projection.body?.result?.ok && projection.body.result.value
+  if (UPSTREAM !== upstream || !Number.isSafeInteger(baseline?.asOfSeq) || baseline.asOfSeq < 0 || baseline.kind === 'cached') {
+    return legacyEnvelope(rpcId, modernError('The image could not be verified in this session.', 'session/attachment-not-in-history'))
+  }
+  const request = { address: sessionHistoryAddress(payload), throughSeq: baseline.asOfSeq, maxMessages: 100 }
+  for (let page = 0; page < 100; page++) {
+    const response = await readModernSessionPage(request, rpcId, signal)
+    const value = response.body?.result?.ok && response.body.result.value
+    if (UPSTREAM !== upstream || response.status !== 200 || !Array.isArray(value?.records)) break
+    for (const record of value.records) {
+      const attachment = imageReference(record?.event, attachmentId)
+      if (!attachment) continue
+      const endpoint = 'session/attachment'
+      let image = await callUpstreamRemote(endpoint, { request: { sessionId, attachment } }, rpcId, signal)
+      if (UPSTREAM === upstream && image.body?.result?.error?.code === 'gateway/input-invalid') {
+        image = await callUpstreamRemote(endpoint, { request: { sessionId, attachmentId } }, rpcId, signal)
+      }
+      return UPSTREAM === upstream && image.body?.result ? legacyEnvelope(rpcId, image.body.result)
+        : legacyEnvelope(rpcId, modernError('The Host could not read this image.', 'session/attachment-unavailable'))
+    }
+    const beforeSeq = value.records[0]?.event?.seq
+    if (!value.hasMore || !Number.isSafeInteger(beforeSeq) || beforeSeq <= 0 || beforeSeq >= (request.beforeSeq ?? Infinity)) break
+    request.beforeSeq = beforeSeq
+  }
+  return legacyEnvelope(rpcId, modernError('The image could not be verified in this session.', 'session/attachment-not-in-history'))
 }
 
 async function refreshModernSessions() {
@@ -3817,6 +3956,71 @@ async function translateSpeechRpc(method, payload, rpcId) {
   return legacyEnvelope(rpcId, { ok: true, value: result.value })
 }
 
+function modernInboxItems(inbox) {
+  return ['next-turn', 'next-step'].flatMap(target =>
+    (Array.isArray(inbox?.[target]) ? inbox[target] : []).filter(message => message?.id).map(message => ({
+      id: message.id,
+      placement: target === 'next-turn' ? 'queued' : message.source?.kind === 'user' ? 'steering' : 'context',
+      message,
+    })))
+}
+
+async function readModernQueue(sessionId, rpcId) {
+  const request = { sessionId }
+  const state = await callUpstreamRemote('session/state', { request }, rpcId)
+  if (!modernResponseNeedsLegacyFallback(state)) {
+    if (state.body?.result?.ok === true) {
+      const { queue, cursor, running } = state.body.result.value || {}
+      if (Array.isArray(queue)) return { items: queue, seq: cursor, running: running === true }
+      if (queue === null) {
+        const projections = await callUpstreamRemote('session/projections', { request }, rpcId)
+        const value = projections.body?.result?.value
+        if (projections.body?.result?.ok && value?.kind === 'sequenced') {
+          return { items: modernInboxItems(value.values?.inbox), seq: value.asOfSeq, running: false }
+        }
+        return { failure: projections }
+      }
+    }
+    return { failure: state }
+  }
+  const list = await callUpstreamRemote('session/list', { _request: {} }, rpcId)
+  if (!list.body?.result?.ok) return { failure: list }
+  const row = list.body.result.value?.items?.find(item => item.sessionId === sessionId)
+  const projected = row?.projections
+  if (projected?.kind === 'sequenced' && projected.values && Object.hasOwn(projected.values, 'inbox')) {
+    return { items: modernInboxItems(projected.values.inbox), seq: projected.asOfSeq, running: row.running === true }
+  }
+  return { failure: { status: 404 } }
+}
+
+function hostStateError(response, unavailableCode) {
+  const error = response?.body?.result?.error
+  if (response?.status === 403 || /(?:forbidden|permission.denied|access.denied)/i.test(error?.code || '')) {
+    return modernError('This device cannot perform that Host operation.', 'host-state/access-denied')
+  }
+  if (modernResponseNeedsLegacyFallback(response)) return modernError('This Host does not expose the required API.', unavailableCode)
+  return error ? { ok: false, error } : modernError('Host state could not be read.', 'host-state/unavailable')
+}
+
+function scheduledExecution(records, messageId, running) {
+  const events = records.map(record => record?.event).filter(Boolean)
+  const entered = events.findIndex(event => event.type === 'user/message' && event.data?.id === messageId)
+  if (entered < 0) return 'unverified'
+  let stepped = false
+  for (const event of events.slice(entered + 1)) {
+    if (event.type === 'turn/start') return 'unverified'
+    if (event.type === 'step/start') stepped = true
+    if (event.type === 'turn/end') {
+      const reason = event.data?.reason?.kind
+      if (reason === 'completed') return 'completed'
+      if (reason === 'aborted' || reason === 'interrupted') return 'aborted'
+      if (['error', 'failed', 'blocked', 'max-tokens', 'rejected'].includes(reason)) return 'failed'
+      return 'unverified'
+    }
+  }
+  return running && stepped ? 'running' : 'unverified'
+}
+
 async function translateModernRpc(method, payload, rpcId, strictReceipt = false) {
   // 语音（可选的 speech-to-text 实验 bundle）有独立失败语义：宿主没启用时上游给
   // 404，必须回 speech/unavailable 信封，而不是让翻译层走 legacy 回退。
@@ -3856,6 +4060,7 @@ async function translateModernRpc(method, payload, rpcId, strictReceipt = false)
     if (modernResponseNeedsLegacyFallback(response)) return legacyFallback('generated RPC session/list unavailable')
     return response.body || legacyEnvelope(rpcId, modernError('DSH session/list returned no JSON response'))
   }
+  if (method === 'session.attachment') return readModernSessionImage(payload, rpcId)
   if (method === 'session.history') {
     let summary = modernState.sessions.get(payload.sessionId)
     if (!summary) {
@@ -3863,7 +4068,8 @@ async function translateModernRpc(method, payload, rpcId, strictReceipt = false)
       summary = modernState.sessions.get(payload.sessionId)
     }
     if (summary?.formatStatus === 'migration-required') return legacyEnvelope(rpcId, modernError('Open the source session in DSH to complete migration, then refresh.', 'session/migration-required', { sessionId: payload.sessionId }))
-    const isChild = !!payload.parentSessionId && typeof payload.subagentMode === 'string'
+    const address = sessionHistoryAddress(payload)
+    const isChild = address.kind === 'subagent'
     let throughSeq = modernState.sessionCursors.get(payload.sessionId) ?? Number(summary?.projections?.asOfSeq)
     if (isChild || summary?.projections?.kind === 'cached' || !modernState.followedSessions?.has(payload.sessionId)) {
       // Cached storage watermarks are not connected stream sequence numbers.
@@ -3877,11 +4083,8 @@ async function translateModernRpc(method, payload, rpcId, strictReceipt = false)
     if (!Number.isSafeInteger(throughSeq) || throughSeq < -1) {
       return legacyEnvelope(rpcId, modernError('DSH did not expose a history cursor for this session', 'session-not-found'))
     }
-    endpoint = 'session/page'
     args = { request: {
-      address: isChild
-        ? { kind: 'subagent', parentSessionId: payload.parentSessionId, childSessionId: payload.sessionId, mode: ['one-shot', 'continuable'].includes(payload.subagentMode) ? payload.subagentMode : 'unknown' }
-        : { kind: 'session', sessionId: payload.sessionId },
+      address,
       throughSeq,
       ...(payload.beforeSeq === undefined ? {} : { beforeSeq: payload.beforeSeq }),
       ...(payload.maxMessages === undefined ? {} : { maxMessages: payload.maxMessages }),
@@ -3890,6 +4093,20 @@ async function translateModernRpc(method, payload, rpcId, strictReceipt = false)
       if (!isChild) requestModernSessionStream(payload.sessionId)
       return { ...legacyHistoryValue(value, summary), ...modernReasoningValue(payload.sessionId) }
     }
+  } else if (method === 'session.continue') {
+    if (!strictReceipt) return legacyEnvelope(rpcId, modernError('Continuation requires an operation receipt.', 'session/continuation-unavailable'))
+    const { sessionId, ending } = payload
+    if (typeof sessionId !== 'string' || !sessionId || sessionId.length > 256 || !Number.isSafeInteger(ending) || ending < 0) {
+      return legacyEnvelope(rpcId, modernError('Invalid continuation request.', 'session/continuation-unavailable'))
+    }
+    const upstream = UPSTREAM
+    const projection = await callUpstreamRemote('session/projections', { request: { sessionId } }, rpcId)
+    const value = projection.body?.result?.ok && projection.body.result.value
+    if (UPSTREAM !== upstream || value?.kind !== 'sequenced' || value.values?.conversationContinuation !== ending) {
+      return legacyEnvelope(rpcId, modernError('This failed turn is no longer available to continue.', 'session/continuation-unavailable'))
+    }
+    endpoint = 'session/prompt'
+    args = { request: { sessionId, requestId: rpcId, mode: 'queue', content: [] } }
   } else if (method === 'session.models') {
     endpoint = 'session/modelCatalog'
     args = {}
@@ -3911,31 +4128,101 @@ async function translateModernRpc(method, payload, rpcId, strictReceipt = false)
     endpoint = 'permissionPresets/catalog'
     args = {}
     transform = modernPermissionCatalog
+  } else if (method === 'skills.list') {
+    endpoint = 'skills/list'
+    args = { request: { sessionId: payload.sessionId } }
+    transform = value => ({ skills: (Array.isArray(value?.skills) ? value.skills : []).flatMap(skill => {
+      if (typeof skill?.name !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,199}$/.test(skill.name)) return []
+      return [{ name: skill.name, description: typeof skill.description === 'string' ? skill.description.slice(0, 500) : '' }]
+    }) })
+  } else if (method === 'session.queueState') {
+    const snapshot = await readModernQueue(payload.sessionId, rpcId)
+    return legacyEnvelope(rpcId, snapshot.failure ? hostStateError(snapshot.failure, 'session/queue-state-unsupported') : { ok: true, value: snapshot })
+  } else if (method === 'session.deliveryStatus') {
+    const snapshot = await readModernQueue(payload.sessionId, rpcId)
+    if (snapshot.failure) return legacyEnvelope(rpcId, hostStateError(snapshot.failure, 'session/queue-state-unsupported'))
+    const request = { address: { kind: 'session', sessionId: payload.sessionId }, throughSeq: snapshot.seq, maxMessages: 32 }
+    if (snapshot.items.some(item => item.id === payload.messageId)) return legacyEnvelope(rpcId, { ok: true, value: { status: 'pending' } })
+    let records = []
+    for (let page = 0; page < 4; page++) {
+      const response = await readModernSessionPage(request, rpcId)
+      if (!response.body?.result?.ok) return legacyEnvelope(rpcId, hostStateError(response, 'session/queue-state-unsupported'))
+      const value = response.body.result.value
+      const pageRecords = value?.records
+      if (!Array.isArray(pageRecords) || !pageRecords.length) break
+      records = [...pageRecords, ...records]
+      const firstSeq = pageRecords[0]?.event?.seq
+      if (pageRecords.some(record => record?.event?.type === 'user/message' && record.event.data?.id === payload.messageId)
+        || !value.hasMore || !Number.isSafeInteger(firstSeq) || (request.beforeSeq !== undefined && firstSeq >= request.beforeSeq)) break
+      request.beforeSeq = firstSeq
+    }
+    return legacyEnvelope(rpcId, { ok: true, value: { status: scheduledExecution(records, payload.messageId, snapshot.running) } })
+  } else if (['schedule.list', 'schedule.view', 'schedule.history', 'schedule.create', 'schedule.edit', 'schedule.run'].includes(method)) {
+    endpoint = 'schedule/' + method.slice('schedule.'.length)
+    args = { request: payload }
   } else if (method.startsWith('session.')) {
     const verb = method.slice('session.'.length)
-    if (!['search', 'create', 'selectModel', 'rename', 'fork', 'prompt', 'attachment', 'updateQueue', 'cancel'].includes(verb)) return legacyFallback('no generated RPC adapter')
+    if (!['search', 'create', 'selectModel', 'rename', 'fork', 'prompt', 'updateQueue', 'cancel'].includes(verb)) return legacyFallback('no generated RPC adapter')
     endpoint = 'session/' + verb
     let request = verb === 'prompt' && !payload.requestId
-      ? { ...payload, requestId: crypto.randomUUID() }
+      ? { ...payload, requestId: rpcId }
       : payload
     // 旧客户端把附件引用整块放在 attachment 里，宿主只认顶层 attachmentId；
     // 缺顶层字段时补上，已装的手机端不升级也能取到缓存里的图片。
+    // （DSH 0.2.2 起 session.attachment 由 readModernSessionImage 提前拦截，
+    //  它同样接受嵌套 attachment 引用；这里保留兼容逻辑给直连的旧路径。）
     if (verb === 'attachment' && request && typeof request === 'object' && request.attachmentId === undefined
       && typeof request.attachment?.attachmentId === 'string' && request.attachment.attachmentId) {
       request = { ...request, attachmentId: request.attachment.attachmentId }
     }
+    if (verb === 'updateQueue' && payload.action?.kind === 'edit') {
+      const snapshot = await readModernQueue(payload.sessionId, rpcId)
+      if (snapshot.failure) return legacyEnvelope(rpcId, hostStateError(snapshot.failure, 'session/queue-state-unsupported'))
+      const row = snapshot.items.find(item => item.id === payload.itemId && item.placement !== 'context')
+      if (!row) return legacyEnvelope(rpcId, modernError('This item is no longer pending.', 'session/queue-item-not-found'))
+      const content = row.message?.content ?? row.content
+      if (!Array.isArray(content) || !content.length || content.some(block => block?.type !== 'text' || typeof block.text !== 'string')) {
+        return legacyEnvelope(rpcId, modernError('The Host cannot preserve attachments during an edit.', 'session/queue-edit-attachments'))
+      }
+      if (!Object.hasOwn(payload, 'expectedContent') || operationJson(content) !== operationJson(payload.expectedContent)) {
+        return legacyEnvelope(rpcId, modernError('The queue item changed; reopen the editor.', 'session/queue-conflict'))
+      }
+      request = { sessionId: payload.sessionId, itemId: payload.itemId, action: payload.action }
+    }
     args = { request }
   } else if (method.startsWith('workspace.')) {
     const verb = method.slice('workspace.'.length)
-    if (!['create', 'rename', 'delete', 'insertBefore', 'insertSessionBefore', 'archiveSession'].includes(verb)) return legacyFallback('no generated RPC adapter')
+    if (!['create', 'rename', 'delete', 'insertBefore', 'insertSessionBefore', 'archiveSession',
+      'unarchiveSession', 'pinSession', 'unpinSession'].includes(verb)) return legacyFallback('no generated RPC adapter')
     endpoint = 'workspace/' + verb
     args = { request: payload }
-    if (verb === 'archiveSession') transform = value => {
+    transform = value => {
       // The HTTP receipt precedes workspace/follow on another connection.
-      // Publish the committed archive set before a client's immediate refresh.
-      if (Array.isArray(value?.archivedSessionIds)) applyModernWorkspaceFrame({ type: 'archived', ...value })
+      // Publish the committed navigation change before a client's immediate refresh.
+      if (verb === 'rename' && value?.workspace) applyModernWorkspaceFrame({ type: 'upsert', workspace: value.workspace })
+      else if (verb === 'delete' && value?.deleted === true) applyModernWorkspaceFrame({ type: 'remove', workspaceId: payload.workspaceId })
+      else if (verb === 'archiveSession' || verb === 'unarchiveSession') {
+        if (Array.isArray(value?.archivedSessionIds)) applyModernWorkspaceFrame({ type: 'archived', ...value })
+      } else if (verb === 'pinSession' || verb === 'unpinSession') {
+        if (Array.isArray(value?.pinnedSessionIds)) applyModernWorkspaceFrame({ type: 'pinned', ...value })
+      }
       return value
     }
+  } else if (method === 'commands.list') {
+    if (!payload?.sessionId) return legacyFallback('session id required for command catalog')
+    endpoint = 'commands/list'
+    args = { agentId: payload.sessionId }
+  } else if (method === 'session.search') {
+    endpoint = 'session/search'
+    args = { request: { query: payload.query } }
+  } else if (method === 'fileReferences.list') {
+    if (!payload?.sessionId) return legacyFallback('session id required for file references')
+    endpoint = 'fileReferences/list'
+    args = { agentId: payload.sessionId, query: String(payload.query || '') }
+  } else if (method === 'sessionReferenceResolver.candidates') {
+    if (!payload?.sessionId) return legacyFallback('session id required for session references')
+    endpoint = 'sessionReferenceResolver/candidates'
+    args = { agentId: payload.sessionId, query: String(payload.query || '') }
   } else if (method.startsWith('goal.')) {
     const verb = method.slice('goal.'.length)
     if (!['create', 'edit', 'pause', 'resume', 'complete', 'clear'].includes(verb)) return legacyFallback('no generated RPC adapter')
@@ -3952,8 +4239,11 @@ async function translateModernRpc(method, payload, rpcId, strictReceipt = false)
     endpoint = 'subagents/list'
     args = { parentSessionId: payload.parentSessionId }
   } else if (method === 'subagent.interrupt') {
-    endpoint = 'subagents/interruptByParent'
-    args = { childSessionId: payload.childSessionId, parentSessionId: payload.parentSessionId, mode: payload.mode }
+    if (typeof payload.childSessionId !== 'string' || !payload.childSessionId.trim() || payload.childSessionId.length > 256) {
+      return legacyEnvelope(rpcId, modernError('A valid child session is required', 'subagent/invalid-target'))
+    }
+    endpoint = 'subagents/interruptByUser'
+    args = { childSessionId: payload.childSessionId }
   } else if (method === 'settings.describe') {
     endpoint = 'settings/describe'
     args = {}
@@ -3991,8 +4281,19 @@ async function translateModernRpc(method, payload, rpcId, strictReceipt = false)
     return legacyFallback('no generated RPC adapter')
   }
 
-  let response = await callUpstreamRemote(endpoint, args, rpcId)
+  let response = method === 'session.history' ? await readModernSessionPage(args.request, rpcId) : await callUpstreamRemote(endpoint, args, rpcId)
   let receiptStage = 'modern-request'
+  if (method.startsWith('schedule.')) {
+    if (response.status === 403 || modernResponseNeedsLegacyFallback(response)) return legacyEnvelope(rpcId, hostStateError(response, 'schedule/unsupported'))
+    if (method === 'schedule.list' && response.body?.result?.error?.code === 'gateway/input-invalid') {
+      return legacyEnvelope(rpcId, modernError('This Host does not support the paginated Schedule contract.', 'schedule/unsupported'))
+    }
+    if (response.body?.result?.ok && (response.body.result.value?.code || (method === 'schedule.list' && !Array.isArray(response.body.result.value?.items)))) {
+      const code = response.body.result.value?.code || 'schedule/unsupported'
+      return legacyEnvelope(rpcId, modernError(code, code))
+    }
+  }
+  if (method === 'session.updateQueue' && response.status === 403) return legacyEnvelope(rpcId, hostStateError(response))
   if (strictReceipt && ((response.status >= 500 && response.status !== 501) || (typeof response.body?.result?.ok !== 'boolean' && ![404,405,501].includes(response.status)))) throw Object.assign(new Error('upstream-uncertain'), { httpStatus: response.status, receiptCategory: response.status >= 500 ? 'upstream-http' : 'invalid-response', receiptStage })
   if (method === 'session.prompt' && imageAdmissionRejected(response.body)) {
     let bridged
@@ -4008,6 +4309,13 @@ async function translateModernRpc(method, payload, rpcId, strictReceipt = false)
       try { response = await callUpstreamRemote(endpoint, { ...args, request: bridged }, rpcId) }
       catch (error) { if (error && typeof error === 'object') error.receiptStage = receiptStage; throw error }
     }
+  }
+  if (method === 'subagent.interrupt' && modernResponseNeedsLegacyFallback(response)) {
+    // A valid RPC rejection or an uncertain write must never be replayed.
+    endpoint = 'subagents/interruptByParent'
+    response = await callUpstreamRemote(endpoint, {
+      childSessionId: payload.childSessionId, parentSessionId: payload.parentSessionId, mode: payload.mode,
+    }, rpcId)
   }
   if (method === 'subagent.list' && modernResponseNeedsLegacyFallback(response)) {
     // DSH 0.2 removed subagents/list; discovery is now a non-activating
@@ -4028,20 +4336,31 @@ async function translateModernRpc(method, payload, rpcId, strictReceipt = false)
         const values = read.body.result.value.values
         const identity = values?.subagent
         if (!identity || identity.mode !== child.mode) return { kind: 'diagnostic', id: child.id, reason: 'corrupt' }
+        const timing = values.subagentTiming
+        const running = !!modernState.sessions.get(child.id)?.running || !!timing?.active
+        const duration = timing?.settledMs + (timing?.active ? Math.max(0, timing.active.through - timing.active.since) : 0)
         return { kind: 'child', id: child.id, mode: identity.mode,
-          ...(identity.label === undefined ? {} : { label: identity.label }),
-          activity: modernState.sessions.get(child.id)?.running ? 'running' : 'inactive',
+          ...(typeof child.name === 'string' && child.name ? { name: child.name } : {}),
+          ...(identity.label || child.label ? { label: identity.label || child.label } : {}),
+          activity: running ? 'running' : 'inactive',
+          ...(Number.isFinite(duration) && duration >= 0 ? { durationMs: duration } : {}),
+          ...(!running && timing?.lastTurnCompleted === true ? { completed: true } : {}),
           hasChildren: Array.isArray(values.subagentCatalog) && values.subagentCatalog.length > 0 }
       } catch { return { kind: 'diagnostic', id: child.id, reason: 'unavailable' } }
     }))
-    return legacyEnvelope(rpcId, { ok: true, value: { entries, parentAvailable: !!modernState.sessions.get(payload.parentSessionId)?.agentAvailable } })
+    const { values, asOfSeq } = parent.body.result.value
+    return legacyEnvelope(rpcId, { ok: true, value: { entries, parentAvailable: !!modernState.sessions.get(payload.parentSessionId)?.agentAvailable,
+      ...(values?.agentTeam ? { agentTeam: values.agentTeam, teamSeq: asOfSeq } : {}) } })
   }
   if (strictReceipt && ((response.status >= 500 && response.status !== 501) || (typeof response.body?.result?.ok !== 'boolean' && ![404,405,501].includes(response.status)))) throw Object.assign(new Error('upstream-uncertain'), { httpStatus: response.status, receiptCategory: response.status >= 500 ? 'upstream-http' : 'invalid-response', receiptStage })
-  if (modernResponseNeedsLegacyFallback(response)) return legacyFallback(`generated RPC ${endpoint} unavailable`)
+  if (modernResponseNeedsLegacyFallback(response)) {
+    if (method === 'session.continue') return legacyEnvelope(rpcId, modernError('This Host cannot continue generation.', 'session/continuation-unavailable'))
+    return legacyFallback(`generated RPC ${endpoint || 'session/events'} unavailable`)
+  }
   if (!response.body?.result?.ok) {
     if (migrationFailure(response)) return migrationReply()
     recordCompatibility('generated-rpc-error', { method, status: response.status, detail: remoteFailureKind(response) })
-    return response.body || legacyEnvelope(rpcId, modernError(`DSH ${endpoint} returned no JSON response`))
+    return response.body || legacyEnvelope(rpcId, modernError(`DSH ${endpoint || 'session/events'} returned no JSON response`))
   }
   return legacyEnvelope(rpcId, { ok: true, value: transform(response.body.result.value) })
 }
@@ -4459,11 +4778,7 @@ function applyModernProjection(sessionId, key, value, seq) {
   legacyPush('mux', { type: 'session/projection', sessionId, key, value, seq })
   if (key === 'inbox') {
     // DSH 0.2 stores queue/steer state in the durable Inbox projection.
-    const items = ['next-turn', 'next-step'].flatMap(target =>
-      (Array.isArray(value?.[target]) ? value[target] : []).filter(message => message?.id).map(message => ({
-        id: message.id, placement: target === 'next-turn' ? 'queued' : 'context', message,
-      })))
-    legacyPush('mux', { type: 'session/queue', sessionId, items })
+    legacyPush('mux', { type: 'session/queue', sessionId, items: modernInboxItems(value), seq })
   }
 }
 
@@ -4498,6 +4813,7 @@ function applyModernWorkspaceFrame(value) {
     modernState.workspaces = {
       items: Array.isArray(value.value?.items) ? value.value.items : [],
       archivedSessionIds: Array.isArray(value.value?.archivedSessionIds) ? value.value.archivedSessionIds : [],
+      pinnedSessionIds: Array.isArray(value.value?.pinnedSessionIds) ? value.value.pinnedSessionIds : [],
     }
     return
   }
@@ -4521,6 +4837,9 @@ function applyModernWorkspaceFrame(value) {
   } else if (value?.type === 'archived') {
     modernState.workspaces = { ...modernState.workspaces, archivedSessionIds: value.archivedSessionIds || [] }
     legacyPush('host', { type: 'host/archived-sessions-changed', archivedSessionIds: value.archivedSessionIds || [] })
+  } else if (value?.type === 'pinned') {
+    modernState.workspaces = { ...modernState.workspaces, pinnedSessionIds: value.pinnedSessionIds || [] }
+    legacyPush('host', { type: 'host/pinned-sessions-changed', pinnedSessionIds: value.pinnedSessionIds || [] })
   }
 }
 
@@ -4680,6 +4999,8 @@ function applyModernRemoteEvent(ws, value) {
     legacyPush('host', { type: 'host/session-activity', sessionId, updatedAt })
   } else if (value.event === 'api-session/error') {
     legacyPush('host', { type: 'host/agent-error', sessionId: args[0], message: String(args[1] || '') })
+  } else if (value.event === 'schedule/changed') {
+    legacyPush('host', { type: 'schedule/changed' })
   } else {
     legacyPush('host', { type: 'host/remote-event', event: value.event, args })
   }
@@ -5172,7 +5493,8 @@ async function validatePollVote(payload) {
 // BEGIN EMBEDDED CLIENT DIAGNOSTICS
 function createDiagnosticSchema() {
   const MAX_EVENTS=160,MAX_CRITICAL=40,MAX_BYTES=48000
-  const kinds=new Set(['rpc','history.load','history.cache','history.render','history.row','session.open','session.back','stream.state','stream.retry','poll.state','client.lifecycle','client.error','feedback.submit','announcement.storage','announcement.fetch','announcement.show','announcement.close','announcement.vote','storage.write','diagnostics.persist'])
+  const kinds=new Set(['rpc','history.load','history.cache','history.render','history.row','session.open','session.back','stream.state','stream.retry','poll.state','client.lifecycle','client.error','feedback.submit','announcement.storage','announcement.fetch','announcement.show','announcement.close','announcement.vote','storage.write','diagnostics.persist','relay.http','relay.fetch'])
+  kinds.add('relay.native')
   const enums={phase:['start','response','prepared','rendered','complete','failed','navigate','cleanup','hit','miss','retry'],channel:['mux','host'],status:['open','closed','connecting','poll','ws','visible','hidden','online','offline','running','stopped','starting','disabled','start-failed','timeout','error','unknown','granted','denied','default'],category:['authentication','timeout','network','render','syntax','upstream','unknown'],errorName:['Error','TypeError','RangeError','SyntaxError','ReferenceError','AbortError','TimeoutError','NetworkError']}
   enums.serviceState=['starting','running','stopped','disabled','start-failed','system-timeout','auth-expired']
   enums.storageKey=['seen','history','votes']
@@ -5183,8 +5505,18 @@ function createDiagnosticSchema() {
   enums.category.push('storage','validation')
   enums.errorName.push('QuotaExceededError','SecurityError','InvalidStateError','DataError','UnknownError')
   enums.reason=['already-open','already-read','version-warning','empty','http','network','invalid-json','too-large','unavailable']
+  enums.httpMethod=['GET','OPTIONS','POST']
+  enums.relayRoute=['session.list','session.history','ws-ticket','operations']
+  enums.relayStage=['received','opening-channel','forwarding-headers','waiting-response','response','local-busy','connect-failed','forward-failed','request-closed','closed-before-response','response-timeout','response-invalid','response-header-limit','resolve-failed','fetch-failed','accepted','reading-headers','worker-rejected','accept-interrupted','header-eof','header-timeout','header-too-large','header-read-failed','request-line-rejected','request-headers-rejected','listener-closed']
+  enums.relayStage.push('native-response','native-timeout','native-network','native-unavailable','native-too-large','native-invalid','native-aborted')
+  enums.relayCors=['allowed','missing','mismatch']
+  enums.relayMode=['mapped','direct']
+  enums.relayListenerBefore=['open','closed','missing']
+  enums.relayListenerAfter=['open','closed','missing']
   const numbers=['durationMs','httpStatus','closeCode','attempt','delayMs','count','rawCount','renderedCount','renderErrors','lastSuccessAt','intervalMin','apiLevel','storageChars','storageKeys','legacyCacheChars','legacyCacheKeys','historyCacheChars','sessionCacheChars','announcementChars','diagnosticChars','droppedEvents']
-  const booleans=['reset','cached','loading','loaded','hasMore','online','enabled','serviceRunning','loginExpired','powerSave','ignoreBatteryOptimizations','notificationsEnabled','persisted','indexedDbAvailable','storageAvailable']
+  numbers.push('relayProxyId','relayAcceptNumber','relayAcceptBefore','relayAcceptAfter')
+  numbers.push('relaySlotLimit','relaySlotsUsedBefore','relaySlotsUsedAfter','relayBusyBefore','relayBusyAfter')
+  const booleans=['reset','cached','loading','loaded','hasMore','online','enabled','serviceRunning','loginExpired','powerSave','ignoreBatteryOptimizations','notificationsEnabled','persisted','indexedDbAvailable','storageAvailable','relayForwarded','relayBodyForwarded']
   const methods=new Set(['session.list','session.history','session.create','session.prompt','session.fork','session.cancel','session.rename','session.selectModel','session.updateQueue','session.getModels','session.getQueue','session.getCompactionStatus','workspace.list','workspace.create','workspace.archiveSession','host.describe','subagent.list','subagent.interrupt','goal.edit','goal.pause','goal.resume','goal.complete','goal.clear'])
   for(const method of ['session.models','llm.discoverModels','llm.providers','credentials.describe','credentials.set','credentials.unset','settings.describe','settings.mutate','settings.openDocument'])methods.add(method)
   const hex=(v,n)=>typeof v==='string'&&new RegExp('^[a-f0-9]{'+n+'}$').test(v)?v:undefined
@@ -5669,7 +6001,7 @@ async function serveAdminApi(req, res, url) {
       }
       if (sub === '/device-keys/create') {
         if (deviceKeyState.keys.length >= 100) return send(409, { error: 'too-many-device-keys', detail: '设备密钥数量已达到上限' })
-        const record = createDeviceKey(payload.note)
+        const record = createDeviceKey(payload.note, payload.hostStateReadOnly === true)
         return record
           ? send(201, { ok: true, entry: { ...record }, deviceKeys: deviceKeysPayload() })
           : send(500, { error: 'write-failed', detail: '无法保存设备密钥' })
@@ -5678,6 +6010,16 @@ async function serveAdminApi(req, res, url) {
       const index = deviceKeyState.keys.findIndex(record => record.id === id)
       if (index < 0) return send(404, { error: 'device-key-not-found', detail: '找不到该设备密钥' })
       const record = deviceKeyState.keys[index]
+      if (sub === '/device-keys/host-state-access') {
+        if (typeof payload.readOnly !== 'boolean') return send(400, { error: 'bad-access' })
+        const previous = record.hostStateReadOnly
+        record.hostStateReadOnly = payload.readOnly
+        if (!saveDeviceKeys()) {
+          record.hostStateReadOnly = previous
+          return send(500, { error: 'write-failed' })
+        }
+        return send(200, { ok: true, entry: { ...record } })
+      }
       if (sub === '/device-keys/note') {
         const previous = { note: record.note, updatedAt: record.updatedAt }
         record.note = String(payload.note || '').trim().slice(0, 40)
@@ -7112,14 +7454,17 @@ function serveWorkbench(req, res, url) {
 
 // ---------- /api 代理 ----------
 const ADAPTIVE_RPC_METHODS = new Set([
-  'agentPresets.list', 'permissionPresets.catalog',
+  'session.queueState', 'session.deliveryStatus', 'schedule.list', 'schedule.view', 'schedule.history', 'schedule.create', 'schedule.edit', 'schedule.run',
+  'agentPresets.list', 'permissionPresets.catalog', 'skills.list',
   'host.describe', 'session.list', 'session.history', 'session.models', 'session.search',
   'session.create', 'session.selectModel', 'session.rename', 'session.fork', 'session.prompt',
   'session.attachment', 'session.updateQueue', 'session.cancel', 'workspace.list',
   'workspace.create', 'workspace.rename', 'workspace.delete', 'workspace.insertBefore',
-  'workspace.insertSessionBefore', 'workspace.archiveSession', 'goal.create', 'goal.edit',
+  'workspace.insertSessionBefore', 'workspace.archiveSession', 'workspace.unarchiveSession',
+  'workspace.pinSession', 'workspace.unpinSession', 'goal.create', 'goal.edit',
   'goal.pause', 'goal.resume', 'goal.complete', 'goal.clear', 'subagent.list',
-  'subagent.interrupt', 'settings.describe', 'settings.mutate', 'settings.openDocument',
+  'subagent.interrupt', 'commands.list', 'fileReferences.list',
+  'sessionReferenceResolver.candidates', 'settings.describe', 'settings.mutate', 'settings.openDocument',
   'credentials.describe', 'credentials.set', 'credentials.unset', 'llm.providers', 'llm.discoverModels',
   // 语音输入：可选实验 bundle，缺失时由 translateSpeechRpc 回 speech/unavailable 信封。
   'speech.catalog', 'speech.transcribe', 'speech.prepare', 'speech.cancelPreparation', 'speech.configure',
@@ -7184,13 +7529,18 @@ async function bridgeVisionPrompt(payload) {
   return { ...payload, content }
 }
 
-async function forwardLegacyRpc(url, raw, allowVisionBridge = true) {
+function parseRpcJson(raw) {
+  try { return JSON.parse(raw) } catch { return null }
+}
+
+async function forwardLegacyRpc(url, raw, allowVisionBridge = true, signal = AbortSignal.timeout(UPSTREAM_REQUEST_TIMEOUT_MS)) {
   const target = new URL(url.pathname + url.search, UPSTREAM)
   const response = await fetch(target, {
     method: 'POST',
     headers: dshUpstreamHeaders({ 'content-type': 'application/json' }),
     body: raw,
-    signal: AbortSignal.timeout(UPSTREAM_REQUEST_TIMEOUT_MS),
+    signal,
+    redirect: 'manual',
   })
   const result = { status: response.status, headers: response.headers, raw: await response.text() }
   if (allowVisionBridge) {
@@ -7226,7 +7576,8 @@ function sendBufferedUpstreamResponse(res, response) {
 // A durable receipt records intent before forwarding. Only a hash of the
 // payload is stored. A crash/timeout is UNKNOWN, never permission to replay a
 // potentially committed upstream write. Old DSH needs no invented RPC support.
-const OPERATION_METHODS = new Set(['session.fork', 'session.create', 'session.prompt', 'session.updateQueue',
+const OPERATION_METHODS = new Set(['session.fork', 'session.create', 'session.prompt', 'session.continue', 'session.updateQueue',
+  'schedule.create', 'schedule.edit', 'schedule.run',
   'session.selectModel', 'session.rename', 'session.cancel', 'workspace.create',
   'workspace.archiveSession', 'goal.edit', 'goal.pause', 'goal.resume', 'goal.complete', 'goal.clear'])
 const OPERATION_DIR = path.join(path.dirname(TOKEN_FILE), 'operations')
@@ -7250,13 +7601,17 @@ function loadOperation(key) {
     if (Date.now() - job.createdAt <= OPERATION_TTL) return job
     operationJobs.delete(key)
   }
-  try {
-    const job = JSON.parse(fs.readFileSync(path.join(OPERATION_DIR, key + '.json'), 'utf8'))
-    if (Date.now() - job.createdAt > OPERATION_TTL) return null
-    if (job.phase === 'running') { job.phase = 'unknown'; job.error = 'gateway-restarted'; saveOperation(key, job) }
-    operationJobs.set(key, job)
-    return job
-  } catch { return null }
+  let raw
+  try { raw = fs.readFileSync(path.join(OPERATION_DIR, key + '.json'), 'utf8') }
+  catch (error) { if (error.code === 'ENOENT') return null; throw error }
+  const job = JSON.parse(raw)
+  if (!Number.isFinite(job?.createdAt) || !['running', 'unknown', 'rejected', 'complete'].includes(job.phase)) {
+    throw new Error('invalid-operation-receipt')
+  }
+  if (Date.now() - job.createdAt > OPERATION_TTL) return null
+  if (job.phase === 'running') { job.phase = 'unknown'; job.error = 'gateway-restarted'; saveOperation(key, job) }
+  operationJobs.set(key, job)
+  return job
 }
 function operationSnapshot(job) {
   return { id: job.id, method: job.method, phase: job.phase, createdAt: job.createdAt,
@@ -7274,13 +7629,14 @@ function operationFailureFacts(error, stage, createdAt) {
     ...(Number.isInteger(httpStatus) && httpStatus >= 100 && httpStatus <= 599 ? { httpStatus } : {}),
     durationMs: Math.max(0, Date.now() - createdAt) }
 }
-function operationResult(body) {
+function operationResult(body, method) {
   const guidance = {
     'image-vision-failed': '图片处理未完成，消息尚未提交。请检查视觉辅助插件或切换支持图片的模型。',
     'session/agent-busy': '当前会话正忙，请等待当前任务结束后再操作。',
     'session/not-found': '会话不存在，请刷新列表后重新打开。',
     'session/model-not-found': '所选模型不可用，请重新选择模型。',
     'session/attachment-invalid': '图片或附件未被主机接受，请检查文件及所选模型的支持情况。',
+    'schedule/input-invalid': '主机拒绝了任务设置。请核对时间、时区、重复规则和投递目标。',
   }
   const visionGuidance = {
     VISION_PLUGIN_MISSING: '当前模型不支持图片，且未安装视觉辅助插件。请安装并启用 dsh-image-vision，或切换支持图片的模型。',
@@ -7292,7 +7648,9 @@ function operationResult(body) {
     message: (code === 'image-vision-failed' && Object.hasOwn(visionGuidance, body.result.error?.details?.reason) && visionGuidance[body.result.error.details.reason]) || (Object.hasOwn(guidance, code) && guidance[code]) || '主机拒绝了操作，请核对会话和当前配置。'
   } } }
   const input = body.result.value || {}, value = {}
-  for (const key of ['accepted', 'sessionId', 'workspaceId', 'archivedSessionIds', 'ref', 'selected', 'model', 'cleared', 'title', 'seq']) {
+  const fields = method?.startsWith('schedule.') ? ['id', 'deleted']
+    : ['accepted', 'deleted', 'sessionId', 'workspaceId', 'archivedSessionIds', 'pinnedSessionIds', 'ref', 'selected', 'model', 'cleared', 'title', 'seq']
+  for (const key of fields) {
     if (input[key] !== undefined) value[key] = input[key]
   }
   if (input.workspace) value.workspace = Object.fromEntries(['workspaceId','path','title','sessionIds'].filter(key => input.workspace[key] !== undefined).map(key => [key,input.workspace[key]]))
@@ -7306,7 +7664,8 @@ async function executeOperation(key, job, payload) {
   try {
     let body
     const url = new URL('/api/' + job.method, UPSTREAM)
-    if (await detectUpstreamApiFlavor() === 'modern') {
+    const modernFirst = job.method === 'session.continue' || await detectUpstreamApiFlavor() === 'modern'
+    if (modernFirst) {
       stage = 'modern-request'
       body = await translateModernRpc(job.method, request.payload, request.rpcId, true)
     }
@@ -7314,17 +7673,19 @@ async function executeOperation(key, job, payload) {
       stage = 'legacy-request'
       const legacy = await forwardLegacyRpc(url, JSON.stringify(request))
       responseStatus = legacy.status
-      if ([404, 405, 501].includes(legacy.status)) {
-        body = await translateModernRpc(job.method, request.payload, request.rpcId, true)
+      const legacyBody = parseRpcJson(legacy.raw)
+      if (modernResponseNeedsLegacyFallback({ status: legacy.status, body: legacyBody })) {
+        if (!modernFirst) {
+          stage = 'modern-request'
+          body = await translateModernRpc(job.method, request.payload, request.rpcId, true)
+        }
         if (body?.__dshRemoteLegacyFallback) body = null
       } else if (legacy.status >= 500) throw Object.assign(new Error('upstream-uncertain'), { httpStatus: legacy.status, receiptCategory: 'upstream-http' })
-      else {
-        try { body = JSON.parse(legacy.raw) } catch { throw Object.assign(new Error('upstream-uncertain'), { httpStatus: legacy.status, receiptCategory: 'invalid-response' }) }
-      }
+      else body = legacyBody
     }
     stage = 'response-validation'
     if (typeof body?.result?.ok !== 'boolean' || Buffer.byteLength(JSON.stringify(body)) > 256 * 1024) throw Object.assign(new Error('upstream-uncertain'), { receiptCategory: 'invalid-response', httpStatus: responseStatus })
-    job.result = operationResult(body)
+    job.result = operationResult(body, job.method)
     job.phase = body.result.ok === true ? 'complete' : 'rejected'
   } catch (error) {
     job.phase = 'unknown'
@@ -7348,7 +7709,10 @@ async function serveOperations(req, res, url) {
   const reply = (status, value) => sendHttpBody(res, status, {
     'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store'
   }, JSON.stringify(value), true)
-  if (req.method === 'OPTIONS') return reply(204, {})
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204)
+    return res.end()
+  }
   if (!['GET', 'POST'].includes(req.method)) return reply(405, { error: 'method-not-allowed' })
   if (!controlAuthorized(req, url)) return reply(401, { error: 'unauthorized' })
   touchDevice(req)
@@ -7358,20 +7722,32 @@ async function serveOperations(req, res, url) {
   // automatically trusted as the same logical host, and device keys cannot read
   // the shared token's operation results.
   const key = operationHash(UPSTREAM.origin + '\0' + String(tokenOf(req, url) || '') + '\0' + id)
-  let old = loadOperation(key)
-  if (req.method === 'GET') return old ? reply(200, operationSnapshot(old)) : reply(404, { error: 'operation-not-found' })
+  if (req.method === 'GET') {
+    try {
+      const old = loadOperation(key)
+      return old ? reply(200, operationSnapshot(old)) : reply(404, { error: 'operation-not-found' })
+    } catch { return reply(503, { error: 'receipt-unavailable' }) }
+  }
   let body
   try { body = JSON.parse(await readApiRequest(req)) } catch (error) { return reply(error.status === 413 ? 413 : 400, { error: error.status === 413 ? 'body-too-large' : 'bad-operation' }) }
   if (!OPERATION_METHODS.has(body?.method) || !body.payload || typeof body.payload !== 'object' || Array.isArray(body.payload)) {
     return reply(400, { error: 'unsupported-operation' })
   }
+  if (req.dshRemoteAuth?.hostStateReadOnly && hostStateWrite(body.method)) return reply(403, { error: 'host-state/access-denied' })
   const fingerprint = operationHash(operationJson({ method: body.method, payload: body.payload }))
-  old = loadOperation(key) // The request body yielded; another POST may have won.
+  let old
+  try { old = loadOperation(key) } catch { return reply(503, { error: 'receipt-unavailable' }) }
   if (old) {
     if (old.fingerprint !== fingerprint) return reply(409, { error: 'operation-conflict' })
     return reply(old.phase === 'running' ? 202 : 200, operationSnapshot(old))
   }
   // Bounded receipts. Never evict an uncertain intent merely to allow replay.
+  const receiptUnavailable = () => {
+    const facts = { method: body.method, stage: 'receipt-save', status: 503 }
+    recordCompatibility('operation-admission-failed', facts)
+    console.warn('[operation]', JSON.stringify(facts))
+    return reply(503, { error: 'receipt-unavailable' })
+  }
   try {
     fs.mkdirSync(OPERATION_DIR, { recursive: true, mode: 0o700 })
     for (const name of fs.readdirSync(OPERATION_DIR)) {
@@ -7382,9 +7758,9 @@ async function serveOperations(req, res, url) {
       }
     }
     if (fs.readdirSync(OPERATION_DIR).filter(n => n.endsWith('.json')).length >= 1000) return reply(429, { error: 'operation-capacity' })
-  } catch { return reply(503, { error: 'receipt-unavailable' }) }
+  } catch { return receiptUnavailable() }
   const job = { id, method: body.method, fingerprint, phase: 'running', createdAt: Date.now() }
-  try { saveOperation(key, job) } catch { return reply(503, { error: 'receipt-unavailable' }) }
+  try { saveOperation(key, job) } catch { return receiptUnavailable() }
   operationJobs.set(key, job)
   // Reply before the upstream completes. A dropped HTTP response never cancels
   // or starts a second operation. The client only retries GET status requests.
@@ -7394,14 +7770,22 @@ async function serveOperations(req, res, url) {
 
 async function proxyLegacyRpcWithModernFallback(req, res, url) {
   const raw = await readApiRequest(req, apiRequestMaxBytes(url))
+  let body
+  try { body = JSON.parse(raw || '{}') } catch { body = null }
+  if (decodeURIComponent(url.pathname) === '/api/session.attachment' && body?.method !== 'session.attachment') {
+    cors(res)
+    return sendHttpBody(res, 400, { 'content-type': 'application/json' }, JSON.stringify({ error: 'bad-request' }))
+  }
+  if (req.dshRemoteAuth?.hostStateReadOnly && hostStateWrite(body?.method)) {
+    sendHttpBody(res, 403, { 'content-type': 'application/json; charset=utf-8' }, JSON.stringify({ error: 'host-state/access-denied' }))
+    return
+  }
   const legacy = await forwardLegacyRpc(url, raw)
-  if (![404, 405, 501].includes(legacy.status)) {
+  if (!modernResponseNeedsLegacyFallback({ status: legacy.status, body: parseRpcJson(legacy.raw) })) {
     if (legacy.status >= 400) recordCompatibility('legacy-rpc-error', { method: url.pathname.slice('/api/'.length), status: legacy.status })
     sendBufferedUpstreamResponse(res, legacy)
     return
   }
-  let body
-  try { body = JSON.parse(raw || '{}') } catch { body = null }
   if (body?.type !== 'client-request' || typeof body.rpcId !== 'string' || !ADAPTIVE_RPC_METHODS.has(body.method)) {
     sendBufferedUpstreamResponse(res, legacy)
     return
@@ -7418,7 +7802,9 @@ async function proxyLegacyRpcWithModernFallback(req, res, url) {
   // optional bundle answers the same 404, and an old host must stay `legacy` so
   // its live collectors keep using the old double-stream contract.
   const speechUnavailable = translated?.result?.ok === false && translated.result.error?.code === 'speech/unavailable'
-  if (body.method !== 'host.describe' && !speechUnavailable) {
+  if (!['host.describe', 'workspace.list'].includes(body.method)
+    && !['schedule/unsupported', 'session/queue-state-unsupported'].includes(translated.result?.error?.code)
+    && !speechUnavailable) {
     const previous = upstreamApiFlavor
     upstreamApiFlavor = 'modern'
     upstreamApiFlavorCheckedAt = Date.now()
@@ -7492,6 +7878,10 @@ async function proxyModernApi(req, res, url) {
     if (body.type !== 'client-request' || typeof body.rpcId !== 'string' || typeof body.method !== 'string') {
       res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' })
       res.end(JSON.stringify({ error: 'bad-request' }))
+      return true
+    }
+    if (req.dshRemoteAuth?.hostStateReadOnly && hostStateWrite(body.method)) {
+      sendHttpBody(res, 403, { 'content-type': 'application/json; charset=utf-8' }, JSON.stringify({ error: 'host-state/access-denied' }))
       return true
     }
     const translated = await translateModernRpc(body.method, body.payload || {}, body.rpcId)
@@ -7629,6 +8019,11 @@ async function proxyLegacyApi(req, res, url) {
   req.pipe(upstreamReq)
 }
 
+function hostStateWrite(method) {
+  const name = method.replace(/\//g, '.').replace(/\.+$/, '')
+  return name === 'session.updateQueue' || (name.startsWith('schedule.') && !['schedule.list', 'schedule.history', 'schedule.catalog', 'schedule.view', 'schedule.deliveryLimits'].includes(name))
+}
+
 function proxyApi(req, res, url) {
   if (req.method === 'OPTIONS') {
     cors(res)
@@ -7657,6 +8052,20 @@ function proxyApi(req, res, url) {
     res.writeHead(401, { 'content-type': 'application/json; charset=utf-8' })
     res.end(JSON.stringify({ error: 'unauthorized' }))
     return
+  }
+  if (url.pathname === '/api/host-state-access' && req.method === 'GET') {
+    cors(res)
+    return sendHttpBody(res, 200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }, JSON.stringify({ writable: req.dshRemoteAuth?.hostStateReadOnly !== true }))
+  }
+  let rpcRoute
+  try { rpcRoute = decodeURIComponent(url.pathname).replace(/\/{2,}/g, '/').replace(/\/+$/, '') } catch { rpcRoute = '' }
+  if (rpcRoute === '/api/session/attachment' || (rpcRoute === '/api/session.attachment' && (url.pathname !== '/api/session.attachment' || req.method !== 'POST')) || rpcRoute === '/api/session.continue') {
+    cors(res)
+    return sendHttpBody(res, 404, { 'content-type': 'application/json' }, JSON.stringify({ error: 'unsupported-endpoint' }))
+  }
+  if (req.dshRemoteAuth?.hostStateReadOnly && hostStateWrite(rpcRoute.slice('/api/'.length))) {
+    cors(res)
+    return sendHttpBody(res, 403, { 'content-type': 'application/json; charset=utf-8' }, JSON.stringify({ error: 'host-state/access-denied' }))
   }
   void proxyModernApi(req, res, url).then(handled => {
     if (!handled) return proxyLegacyApi(req, res, url)
@@ -7729,13 +8138,22 @@ function createFileInbox({ root, resolveSource, validAuth, now = Date.now, maxFi
     return row
   }
   return {
-    register: (auth, key, name) => lock(() => {
-      if (!keyOk(key) || !validAuth(auth)) throw fail('invalid-receiver', 403)
-      let d = state.devices.find(row => row.auth === auth && row.keyHash === digest(key))
+    register: (auth, key, name, legacyKey) => lock(() => {
+      if (!keyOk(key) || !validAuth(auth) || (legacyKey !== undefined && !keyOk(legacyKey))) throw fail('invalid-receiver', 403)
+      const keyHash = digest(key)
+      const legacyHash = legacyKey ? digest(legacyKey) : keyHash
+      let d = state.devices.find(row => row.auth === auth && row.keyHash === keyHash)
+      const legacy = legacyHash === keyHash ? null : state.devices.find(row => row.auth === auth && row.keyHash === legacyHash)
+      if (!d && legacy) {
+        d = legacy; d.keyHash = keyHash
+      } else if (d && legacy) {
+        for (const row of state.transfers) if (row.deviceId === legacy.id && row.auth === auth) row.deviceId = d.id
+        state.devices = state.devices.filter(row => row !== legacy)
+      }
       if (!d) {
         state.devices = state.devices.filter(row => validAuth(row.auth) && row.lastSeenAt > now() - 30 * ttl)
         if (state.devices.length >= 100) throw fail('too-many-receivers', 409)
-        d = { id: crypto.randomUUID(), auth, keyHash: digest(key) }; state.devices.push(d)
+        d = { id: crypto.randomUUID(), auth, keyHash }; state.devices.push(d)
       }
       d.name = String(name || 'Remote 设备').replace(/[\x00-\x1f]/g, '').slice(0, 60)
       d.lastSeenAt = now(); save()
@@ -7744,7 +8162,9 @@ function createFileInbox({ root, resolveSource, validAuth, now = Date.now, maxFi
     devices: () => lock(() => state.devices.filter(d => validAuth(d.auth)).map(d => ({ id: d.id, name: d.name, lastSeenAt: d.lastSeenAt, online: now() - d.lastSeenAt < 45000 }))),
     list: (auth, key) => lock(() => {
       const d = device(auth, key)
-      return state.transfers.filter(row => row.deviceId === d.id).slice(-50).reverse().map(view)
+      const rows = state.transfers.filter(row => row.deviceId === d.id).reverse()
+      let historyLimit = 50 - rows.filter(row => !terminal.has(row.phase)).length
+      return rows.filter(row => !terminal.has(row.phase) || historyLimit-- > 0).map(view)
     }),
     send: body => lock(async () => {
       if (!idOk(body.id) || typeof body.path !== 'string' || typeof body.workspaceRoot !== 'string' || typeof body.deviceId !== 'string' || typeof body.sessionId !== 'string') throw fail('invalid-delivery')
@@ -7870,6 +8290,7 @@ async function serveFileInbox(req, res, url) {
     if (req.method === 'GET') return reply(200, { transfers: await fileInbox.list(auth, key) })
     if (req.method !== 'POST') return reply(405, { error: 'method-not-allowed' })
     if (body.action === 'register') return reply(200, await fileInbox.register(auth, key, body.name))
+    if (body.action === 'register-device') return reply(200, await fileInbox.register(auth, key, body.name, body.legacyKey))
     if (['accept', 'reject'].includes(body.action)) return reply(200, await fileInbox.decide(auth, key, body.id, body.action))
     if (body.action === 'receipt') return reply(200, await fileInbox.acknowledge(auth, key, body.id, body.phase))
     return reply(400, { error: 'invalid-action' })

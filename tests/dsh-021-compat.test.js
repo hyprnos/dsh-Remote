@@ -8,6 +8,7 @@ function bridge(){
  vm.runInContext(gateway.slice(gateway.indexOf('function legacyEnvelope('),gateway.indexOf('function modernResponseNeedsLegacyFallback('))+section(gateway,'function updateModernSessions(')+gateway.slice(gateway.indexOf('async function translateModernRpc('),gateway.indexOf('function wsAccept('))+gateway.slice(gateway.indexOf('function requestModernSessionStream('),gateway.indexOf('function applyModernProjection(')),c)
  c.legacyHistoryValue=(value,summary)=>({...value,projections:summary?.projections})
  c.modernReasoningValue=()=>({})
+ vm.runInContext(section(gateway,'async function readModernSessionPage(')+'\n'+gateway.slice(gateway.indexOf('function sessionHistoryAddress('),gateway.indexOf('function imageReference(')),c)
  vm.runInContext(gateway.slice(gateway.indexOf('function modernPermissionCatalog('),gateway.indexOf('async function translateModernRpc(')),c)
  return {c,modernState}
 }
@@ -92,6 +93,20 @@ test('DSH 0.2.1: permission preset catalog is republished with bounded rows',asy
  const empty=await c.translateModernRpc('permissionPresets.catalog',{},'empty')
  assert.deepEqual([...empty.result.value.options],[])
  assert.equal(empty.result.value.defaultPreset,'')
+})
+
+test('slash suggestions read the native skill catalog scoped to the session and omit paths', async () => {
+ const { c } = bridge()
+ c.callUpstreamRemote = async (endpoint, args) => {
+  assert.equal(endpoint, 'skills/list')
+  assert.equal(args.request.sessionId, 'session-1')
+  return { status: 200, body: { result: { ok: true, value: { skills: [
+   { name: 'test-skill', description: 'Test skill', path: '/private/SKILL.md', modelInvocable: false },
+   { name: 'bad/name' },
+  ] } } } }
+ }
+ const response = await c.translateModernRpc('skills.list', { sessionId: 'session-1' }, 'skills')
+ assert.deepEqual(JSON.parse(JSON.stringify(response.result.value)), { skills: [{ name: 'test-skill', description: 'Test skill' }] })
 })
 
 for(const file of ['public/app.js','public/desktop/desktop.js']){

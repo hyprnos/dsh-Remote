@@ -77,7 +77,9 @@
       item.append(element('strong','',row.method),element('code','',row.id),
         element('span','workflow-muted',remote
           ? label('结果待确认（来自其他连接，切回后可查询）','Unconfirmed (from another connection; switch back to check)')
-          : label('结果待确认，不会自动重复提交','Unconfirmed; never automatically submitted again')))
+          : row.receiptMissing
+            ? label('网关找不到回执。请核对会话后结束跟踪。','The gateway has no receipt. Check the conversation before ending tracking.')
+            : label('结果待确认，不会自动重复提交','Unconfirmed; never automatically submitted again')))
       if(remote&&row.origin)item.append(element('p','workflow-muted',row.origin))
       if(!remote){
         const check=button('查询结果','Check result',async()=>{
@@ -85,7 +87,10 @@
           try {
             const value=await root.DshOperations.check(row.id)
             if(!sheet.open||target!==operationList)return
-            item.append(element('p','',value?label('当前状态：','Status: ')+value.phase:label('暂时无法确认，请核对会话。','Unable to confirm. Check the conversation.')))
+            const status = value?.receiptMissing
+              ? label('网关找不到回执，请核对会话。','The gateway has no receipt. Check the conversation.')
+              : value ? label('当前状态：','Status: ')+value.phase : label('暂时无法确认，请核对会话。','Unable to confirm. Check the conversation.')
+            item.append(element('p','',status))
             if(value?.phase==='complete'){config.refresh();config.recover?.(row,value);check.remove()}
           }catch{item.append(element('p','',label('网络不可达，可稍后查询。','Network unavailable. Check later.')))}
           finally{check.disabled=false}
@@ -169,6 +174,8 @@
       if(row){const mark=element('span','workflow-setting-icon');mark.append(icon(key==='servers'?'host':key));row.prepend(mark)}
     }
     for(const [target,name] of [[plugins,'plugins'],[receipts,'receipts']]){const mark=element('span','workflow-setting-icon');mark.append(icon(name));target.prepend(mark)}
+    // 本分支默认不用云中转：隐藏「云中转」入口（设置页与 relay 设置区在 mount 时一并移除）
+    if(root.__DSR_FORK__?.relay === false)home.querySelector('[data-settings-group="cloud-relay"]')?.remove()
     const work=element('section','workflow-more-group'),preferences=element('section','workflow-more-group')
     const workTitle=element('h2'),preferenceTitle=element('h2');rename(workTitle,'连接与工作','Connections and work');rename(preferenceTitle,'偏好与维护','Preferences and maintenance')
     const workList=element('div','workflow-settings-list'),preferenceList=element('div','workflow-settings-list')
@@ -278,7 +285,6 @@
         button('导出会话','Export conversation',()=>{actions.close();void config.command('/export')}),
         button('压缩上下文','Compact context',()=>{actions.close();void config.command('/compact')}))
     }
-    for(const el of document.querySelectorAll('[data-cmd="/compact"],[data-cmd="/export"],[data-ds-cmd="/compact"],[data-ds-cmd="/export"]'))el.remove()
   }
   function setupSecondaryPages() {
     const definitions={
@@ -404,8 +410,18 @@
     sheet.addEventListener('close',()=>{if(!sheet.open){restoreAttention();operationList=null}})
     setupMore();setupStart();setupComposer();config.start?.()
     const relaySettings=$('relay-settings')
-    // 本分支默认不用云中转：隐藏中转/端到端设置区块（代码保留，改 fork 标记即可恢复）
-    if(root.__DSR_FORK__?.relay === false){relaySettings?.remove()}else if(relaySettings){$('settings-page-servers')?.append(relaySettings);root.DshRelaySettings?.mount(relaySettings,{connection:config.relay||config.operations});root.DshE2eeTransport?.mount(relaySettings,{connection:config.relay||config.operations,onConnect:config.e2eeConnect,onModeChange:config.e2eeModeChange,onAutoPaired:config.e2eeAutoPaired,onScan:config.e2eeScan})}
+    if(relaySettings){
+      const cloudPage=$('settings-page-cloud-relay')
+      if(root.__DSR_FORK__?.relay === false){
+        // 本分支默认不用云中转：隐藏中转/端到端设置区块（代码保留，改 fork 标记即可恢复）
+        relaySettings.remove()
+        $('settings-page-cloud-relay')?.remove()
+      }else{
+        if(cloudPage)root.DshSponsor?.setInAppEntry(()=>config.settings('cloud-relay'))
+        root.DshRelaySettings?.mount(relaySettings,{connection:config.relay||config.operations,service:!!cloudPage})
+        root.DshE2eeTransport?.mount(relaySettings,{connection:config.relay||config.operations,onConnect:config.e2eeConnect,onModeChange:config.e2eeModeChange,onAutoPaired:config.e2eeAutoPaired,onScan:config.e2eeScan})
+      }
+    }
     setupSecondaryPages()
     const overview=$('view-activity');if(overview)overview.dataset.workflowLegacy='overview'
     if(!config.desktop){

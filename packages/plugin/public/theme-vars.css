@@ -1,5 +1,5 @@
-/* DSH Remote · 移动优先 · 十二皮肤(默认深空/深色落日/亮色易北爱乐厅/中性草原孤塔/黑曜白/亮色蓝色大肥鱼/亮色企鹅女管白昼/深色企鹅女管极夜/亮色波奇酱/亮色伊地知虹夏/亮色山田凉/亮色喜多郁代)
- * 统一 --dsr-* 变量; 主题由 <html data-theme="default|dark|light|neutral|mono|fish|penguin|penguin-night|bocchi|nijika|ryo|kita"> 驱动, theme.js 持久化。
+/* DSH Remote · 移动优先
+ * 统一 --dsr-* 变量。主题由 html[data-theme] 驱动，theme.js 持久化。
  * 红绿色弱友好原则: 状态语义色之外, 品牌色使用蓝/青 + 橙/紫系, 避免红绿配对。
  * 角色皮肤(蓝色大肥鱼/企鹅女管)另有独立皮肤包 public/skins/<name>/skin.css, 只含配色与装饰, 不改布局。 */
 
@@ -23,7 +23,8 @@ html[data-theme="penguin-night"] { color-scheme: dark; }
 html[data-theme="light"],
 html[data-theme="neutral"],
 html[data-theme="fish"],
-html[data-theme="penguin"] { color-scheme: light; }
+html[data-theme="penguin"],
+html[data-theme="miku"] { color-scheme: light; }
 @media (prefers-color-scheme: light) {
   html:not([data-theme]) { color-scheme: light; }
 }
@@ -812,6 +813,41 @@ html[data-theme="bocchi"] {
   color-scheme: light;
 }
 
+/* 企鹅物流：夜蓝货站与琥珀信号灯。 */
+html[data-theme="penguin-logistics"] {
+  color-scheme: dark;
+  --dsr-bg: #12161B;
+  --dsr-bg-2: #161D24;
+  --dsr-panel: #1D252E;
+  --dsr-panel-2: #28343F;
+  --dsr-line: #3C4B59;
+  --dsr-divider: #A0B9CB30;
+  --dsr-text: #F5F1EB;
+  --dsr-muted: #B6C3D5;
+  --dsr-text-disabled: #8190A5;
+  --dsr-accent: #E9B66F;
+  --dsr-on-accent: #1C130A;
+  --dsr-accent-strong: #F5C78B;
+  --dsr-accent-soft: #E9B66F22;
+  --dsr-accent-line: #E9B66F70;
+  --dsr-accent-2: #8BC0D0;
+  --dsr-accent-2-strong: #BDE3EC;
+  --dsr-accent-2-soft: #8BC0D020;
+  --dsr-accent-2-line: #8BC0D070;
+  --dsr-brand-a: #E9B66F;
+  --dsr-brand-b: #8BC0D0;
+  --dsr-head-bg: #161D24;
+  --dsr-nav-bg: #1D252E;
+  --dsr-nav-muted: #B6C3D5;
+  --dsr-nav-active: #F5C78B;
+  --dsr-composer-bg: #1D252E;
+  --dsr-head-running-bg: linear-gradient(90deg, #161D24, #263C47, #315463, #263C47, #161D24);
+  --dsr-head-running-line: #8BC0D070;
+  --dsr-head-interrupted-bg: linear-gradient(90deg, #161D24, #3D2529, #682F32, #3D2529, #161D24);
+  --dsr-head-interrupted-line: #FF8F6B85;
+  --dsr-glow: #E9B66F50;
+}
+
 /* 结束乐队 · 伊地知虹夏：暖金鼓点，独立亮色主题。 */
 html[data-theme="nijika"] {
   --dsr-neutral-0: #FFFFFF;
@@ -1040,5 +1076,68 @@ html[data-theme="kita"] {
   --btr-stripe: #3D659E20;
   --btr-tape-a: #E99B83;
   --btr-tape-b: #EFCA79;
+  color-scheme: light;
+}
+
+/* 初音未来：清透薄荷纸面，深青色操作按钮。 */
+html[data-theme="miku"] {
+  --dsr-neutral-0: #FFFFFF;
+  --dsr-neutral-1: #F3FFFC;
+  --dsr-neutral-2: #E2F7F2;
+  --dsr-neutral-3: #BBDDD8;
+  --dsr-neutral-4: #86BBB3;
+  --dsr-neutral-5: #638F8B;
+  --dsr-neutral-6: #526D69;
+  --dsr-neutral-7: #126D69;
+  --dsr-neutral-8: #155753;
+  --dsr-neutral-9: #173B3B;
+  --dsr-bg: #F3FFFC;
+  --dsr-bg-2: #EAF9F5;
+  --dsr-panel: #FFFFFF;
+  --dsr-panel-2: #E2F7F2;
+  --dsr-line: #BBDDD8;
+  --dsr-divider: #173B3B1F;
+  --dsr-text: #173B3B;
+  --dsr-muted: #526D69;
+  --dsr-text-disabled: #526D6999;
+  --dsr-accent: #126D69;
+  --dsr-on-accent: #FFFFFF;
+  --dsr-accent-strong: #155753;
+  --dsr-accent-soft: #126D691A;
+  --dsr-accent-line: #126D6959;
+  --dsr-accent-2: #A3296A;
+  --dsr-accent-2-strong: #812155;
+  --dsr-accent-2-soft: #A3296A1A;
+  --dsr-accent-2-line: #A3296A59;
+  --dsr-brand-a: #126D69;
+  --dsr-brand-b: #A3296A;
+  --dsr-success: #157347;
+  --dsr-success-soft: #1573471A;
+  --dsr-success-line: #15734759;
+  --dsr-warning: #8A4C08;
+  --dsr-warning-soft: #8A4C081F;
+  --dsr-warning-line: #8A4C0859;
+  --dsr-on-warning: #FFFFFF;
+  --dsr-error: #BE2443;
+  --dsr-error-soft: #BE24431F;
+  --dsr-error-line: #BE244359;
+  --dsr-info: #245FAA;
+  --dsr-info-soft: #245FAA1A;
+  --dsr-info-line: #245FAA59;
+  --dsr-head-bg: #F9FFFCF2;
+  --dsr-nav-bg: #FFFFFFEB;
+  --dsr-nav-muted: #526D69;
+  --dsr-nav-active: #126D69;
+  --dsr-nav-badge-bg: #A3296A;
+  --dsr-nav-badge-text: #FFFFFF;
+  --dsr-composer-bg: #FFFFFFEB;
+  --dsr-overlay: #173B3B66;
+  --dsr-code-bg: #173B3B0D;
+  --dsr-shadow: #173B3B14;
+  --dsr-glow: #126D6920;
+  --dsr-head-running-bg: linear-gradient(90deg, #F3FFFC, #E2F7F2, #FFFFFF, #A3296A30, #F3FFFC);
+  --dsr-head-running-line: #126D6999;
+  --dsr-head-interrupted-bg: linear-gradient(90deg, #F3FFFC, #E2F7F2, #FFFFFF, #BE244330, #F3FFFC);
+  --dsr-head-interrupted-line: #BE244394;
   color-scheme: light;
 }
