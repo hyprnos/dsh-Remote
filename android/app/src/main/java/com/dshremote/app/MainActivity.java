@@ -16,6 +16,8 @@ import android.webkit.JavascriptInterface;
 import android.webkit.WebSettings;
 import android.widget.Toast;
 
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.core.content.FileProvider;
 
 import com.getcapacitor.BridgeActivity;
@@ -25,12 +27,26 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.json.JSONObject;
 
 public class MainActivity extends BridgeActivity {
-  private final CloudRelayRegistration cloudRelayRegistration = new CloudRelayRegistration(this);
+  private final CloudRelayRegistration cloudRelayRegistration = new CloudRelayRegistration(this, this::checkCloudRelayMessages);
   private boolean cloudRelayPortalOpened;
+  private boolean cloudRelayForeground;
+  private int lastCloudRelayUnread;
+  private final AtomicReference<String> pendingRelayActivation = new AtomicReference<>();
+  private final ActivityResultLauncher<Intent> cloudRelayPortal = registerForActivityResult(
+      new ActivityResultContracts.StartActivityForResult(), result -> {
+        Intent data = result.getData();
+        if (result.getResultCode() != RESULT_OK || data == null) return;
+        String activation = data.getStringExtra(CloudRelayActivity.RESULT_ACTIVATION);
+        if (activation == null || activation.length() > 1024) return;
+        pendingRelayActivation.set(activation);
+        if (getBridge() != null) getBridge().getWebView().evaluateJavascript(
+            "window.dispatchEvent(new Event('dsh-relay-activation'))", null);
+      });
   @Override
   protected void load() {
     // Clear only the resource cache, before Capacitor starts loading the page.
@@ -58,6 +74,25 @@ public class MainActivity extends BridgeActivity {
   }
 
   private final Handler main = new Handler(Looper.getMainLooper());
+  private final Runnable pollCloudRelay = new Runnable() {
+    @Override public void run() {
+      cloudRelayRegistration.refresh();
+      main.postDelayed(this, 60000);
+    }
+  };
+
+  private void checkCloudRelayMessages() {
+    if (!cloudRelayForeground) return;
+    if ("none".equals(cloudRelayRegistration.status())) {
+      lastCloudRelayUnread = 0;
+      main.removeCallbacks(pollCloudRelay);
+      return;
+    }
+    int unread = cloudRelayRegistration.unreadMessages();
+    if (unread < 0) return;
+    if (unread > lastCloudRelayUnread) Toast.makeText(this, R.string.cloud_relay_unread, Toast.LENGTH_LONG).show();
+    lastCloudRelayUnread = unread;
+  }
   private volatile String overlapInsets = "{\"top\":0,\"bottom\":0,\"mode\":\"overlap\"}";
   private volatile String pendingNavigation = "";
   private LanDiscovery lanDiscovery;
@@ -191,9 +226,6 @@ public class MainActivity extends BridgeActivity {
 
   @Override
   protected void onCreate(Bundle savedInstanceState) {
-    // Warm the paired host before the WebView starts loading, so the first screen's
-    // requests can take ready E2EE channels instead of waiting for a handshake.
-    try { E2eeBridge.warmLast(getApplicationContext()); } catch (Throwable ignored) {}
     super.onCreate(savedInstanceState);
     installBackDispatcher();
     new Thread(() -> EncryptedDownloads.cleanup(getApplicationContext()), "DSH-download-cleanup").start();
@@ -236,15 +268,26 @@ public class MainActivity extends BridgeActivity {
   @Override
   public void onResume() {
     super.onResume();
+    cloudRelayForeground = true;
     if (cloudRelayPortalOpened) {
       cloudRelayPortalOpened = false;
       cloudRelayRegistration.invalidate();
     }
-    E2eeBridge.warm();
+    main.removeCallbacks(pollCloudRelay);
+    main.post(pollCloudRelay);
+    // Chromium may deliver visibilitychange late (or not at all) when a frozen
+    // WebView resumes; give the client an explicit recovery signal in parallel.
+    if (getBridge() != null) {
+      getBridge().getWebView().evaluateJavascript(
+          "window.dispatchEvent(new Event('dshremote:resume'))", null);
+    }
   }
 
   @Override
   public void onPause() {
+    cloudRelayForeground = false;
+    main.removeCallbacks(pollCloudRelay);
+    cloudRelayRegistration.dispose();
     if (lanDiscovery != null) lanDiscovery.cancel();
     RemotePollService.restoreIfEnabled(this, false);
     PeakReminderService.restoreIfEnabled(this, false);
@@ -252,6 +295,7 @@ public class MainActivity extends BridgeActivity {
   }
 
   @Override public void onDestroy() {
+    main.removeCallbacks(pollCloudRelay);
     cloudRelayRegistration.dispose();
     if (lanDiscovery != null) lanDiscovery.destroy();
     super.onDestroy();
@@ -603,23 +647,61 @@ public class MainActivity extends BridgeActivity {
   private class BackgroundBridge {
     @JavascriptInterface
     public void openCloudRelay() {
-      openCloudRelayPortal(false);
+      openCloudRelayPortal(false, false);
     }
 
     @JavascriptInterface
-    public void openCloudRelayManagement() { openCloudRelayPortal(true); }
+    public void openCloudRelayManagement() { openCloudRelayPortal(true, false); }
+
+    @JavascriptInterface
+    public void openCloudRelayInbox() { openCloudRelayPortal(true, true); }
+
+    @JavascriptInterface
+    public void openCloudRelayAutomaticCheckout(String ticket) {
+      if (ticket != null && ticket.matches("[a-f0-9]{32}")) openCloudRelayPortal(false, false, ticket);
+    }
+
+    @JavascriptInterface
+    public String cloudRelayAutomaticActivation(String ticket) { return cloudRelayRegistration.activation(ticket); }
+
+    @JavascriptInterface
+    public void refreshCloudRelayAutomaticActivation(String ticket) {
+      if (ticket != null && ticket.matches("[a-f0-9]{32}")) {
+        runOnUiThread(() -> { if (cloudRelayForeground) cloudRelayRegistration.refresh(ticket); });
+      }
+    }
 
     @JavascriptInterface
     public String cloudRelayRegistration() { return cloudRelayRegistration.status(); }
 
     @JavascriptInterface
-    public void refreshCloudRelayRegistration() { runOnUiThread(cloudRelayRegistration::refresh); }
+    public long cloudRelayRegistrationExpiresAt() { return cloudRelayRegistration.expiresAt(); }
 
-    private void openCloudRelayPortal(boolean manage) {
+    @JavascriptInterface
+    public boolean cloudRelayRegistrationCanAddPacks() { return cloudRelayRegistration.addonAvailable(); }
+
+    @JavascriptInterface
+    public int cloudRelayUnreadMessages() { return cloudRelayRegistration.unreadMessages(); }
+
+    @JavascriptInterface
+    public String takeCloudRelayActivation() { return pendingRelayActivation.getAndSet(null); }
+
+    @JavascriptInterface
+    public void refreshCloudRelayRegistration() {
+      runOnUiThread(() -> { if (cloudRelayForeground) cloudRelayRegistration.refresh(); });
+    }
+
+    private void openCloudRelayPortal(boolean manage, boolean inbox) {
+      openCloudRelayPortal(manage, inbox, null);
+    }
+
+    private void openCloudRelayPortal(boolean manage, boolean inbox, String ticket) {
       runOnUiThread(() -> {
         cloudRelayPortalOpened = true;
         cloudRelayRegistration.dispose();
-        startActivity(new Intent(MainActivity.this, CloudRelayActivity.class).putExtra(CloudRelayActivity.EXTRA_MANAGE, manage));
+        cloudRelayPortal.launch(new Intent(MainActivity.this, CloudRelayActivity.class)
+            .putExtra(CloudRelayActivity.EXTRA_MANAGE, manage).putExtra(CloudRelayActivity.EXTRA_INBOX, inbox)
+            .putExtra(CloudRelayActivity.EXTRA_AUTOMATIC_TICKET, ticket));
       });
     }
 
@@ -642,7 +724,20 @@ public class MainActivity extends BridgeActivity {
 
     @JavascriptInterface
     public void handlePendingEvent(String base, String token, String json, boolean enabled) {
-      try { PendingNotifications.handle(MainActivity.this, base, token, new JSONObject(json), enabled); } catch (Exception ignored) {}
+      try {
+        JSONObject frame = new JSONObject(json);
+        synchronized (PendingNotifications.class) {
+          // After a host/credential switch, a delayed foreground frame from the
+          // old identity must not create a new reminder. The saved pair is written
+          // by syncBgConfig() at startup and on every server/token change; the
+          // check shares the lock used by saveBackgroundConfig().
+          SharedPreferences prefs = getSharedPreferences("dsh_remote_bg", MODE_PRIVATE);
+          String savedBase = prefs.getString("base", ""), savedToken = prefs.getString("token", "");
+          if (!savedBase.isEmpty() && !savedToken.isEmpty()
+              && (!base.equals(savedBase) || !token.equals(savedToken))) return;
+          PendingNotifications.handle(MainActivity.this, base, token, frame, enabled);
+        }
+      } catch (Exception ignored) {}
     }
 
     @JavascriptInterface
@@ -679,10 +774,16 @@ public class MainActivity extends BridgeActivity {
         boolean notifyTaskDone = o.optBoolean("notifyTaskDone", true);
         SharedPreferences prefs = getSharedPreferences("dsh_remote_bg", MODE_PRIVATE);
         synchronized (PendingNotifications.class) {
-          boolean changed = !base.equals(prefs.getString("base", "")) || !token.equals(prefs.getString("token", ""));
+          String oldBase = prefs.getString("base", ""), oldToken = prefs.getString("token", "");
+          boolean changed = PollBatch.identityChanged(oldBase, oldToken, base, token);
           if (changed) {
-            PendingNotifications.clear(MainActivity.this);
-            prefs.edit().remove("seq_mux").remove("seq_host").remove("epoch_mux").remove("epoch_host").remove("seeded_mux").remove("seeded_host").apply();
+            // Old host/credentials: cancel delivered reminders for that identity,
+            // drop its task run state and transcript pointers, but keep the
+            // `seen:` tombstones so an old replay cannot resurrect a reminder.
+            PendingNotifications.clearForIdentity(MainActivity.this, oldBase, oldToken);
+            TaskNotifications.clearForIdentity(MainActivity.this, oldBase, oldToken);
+            prefs.edit().remove("seq_mux").remove("seq_host").remove("epoch_mux").remove("epoch_host")
+                .remove("seeded_mux").remove("seeded_host").remove("last_success_at").remove("last_http_status").apply();
           }
           SharedPreferences.Editor editor = prefs.edit()
               .putBoolean("enabled", enabled)
@@ -696,8 +797,15 @@ public class MainActivity extends BridgeActivity {
         }
         Intent intent = new Intent(MainActivity.this, RemotePollService.class);
         if (enabled) {
+          // refresh=true restarts the loop immediately, so a new interval takes
+          // effect without waiting for the old delay. onStartCommand bumps the
+          // service generation; an in-flight long poll from the previous round
+          // is discarded on return and cannot post a duplicate reminder.
           return RemotePollService.restoreIfEnabled(MainActivity.this, true);
         } else {
+          // The enabled=false flag is stored before stopService(); an in-flight
+          // poll re-checks it under the PendingNotifications lock and returns
+          // without posting anything.
           stopService(intent);
           prefs.edit().putString("service_state", "disabled").remove("service_error").apply();
         }

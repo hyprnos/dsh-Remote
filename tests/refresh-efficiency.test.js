@@ -14,6 +14,55 @@ test('mobile mux recovery schedules the active history immediately and coalesces
   context.resyncAfterStreamOpen()
   assert.deepEqual(calls, [['fixture', 0]])
 })
+test('mobile authentication errors keep the current page and only notify once until recovery', async () => {
+  const source = read(files[0])
+  const notices = []
+  const badgeUpdates = []
+  let generation = 0
+  let rpc = async () => { throw new Error('AUTH') }
+  const context = vm.createContext({
+    rpc: (...args) => rpc(...args),
+    captureConnection: () => {
+      const captured = generation
+      return { valid: () => captured === generation }
+    },
+    t: key => key,
+    toast: message => notices.push(message),
+    updateConn: () => badgeUpdates.push(context.activeConnectionIssue()),
+    showView: () => assert.fail('An auth error replaced the active page'),
+  })
+  context.connectionHealthMonitor = new (require('../public/network.js').ConnectionMonitor)({
+    capture: context.captureConnection, changed: context.updateConn
+  })
+  context.getConnectionMonitor = () => context.connectionHealthMonitor
+  vm.runInContext(section(source, 'function activeConnectionIssue()') + section(source, 'function authFailure('), context)
+  vm.runInContext(section(source, 'async function safeRpc('), context)
+
+  assert.equal(await context.safeRpc('session.list', {}), null)
+  assert.equal(await context.safeRpc('session.list', {}), null)
+  assert.deepEqual(notices, ['conn.authNotice'])
+  assert.deepEqual(badgeUpdates, [401])
+
+  const stale = deferred()
+  rpc = () => stale.promise
+  const formerRequest = context.safeRpc('session.list', {})
+  generation++
+  assert.equal(context.activeConnectionIssue(), null)
+  stale.resolve(Promise.reject(new Error('AUTH')))
+  assert.equal(await formerRequest, null)
+  assert.deepEqual(badgeUpdates, [401])
+
+  rpc = async () => { throw Object.assign(new Error('HTTP 426'), { status: 426 }) }
+  assert.equal(await context.safeRpc('session.list', {}), null)
+  assert.deepEqual(notices, ['conn.authNotice', 'conn.pairingNotice'])
+  assert.equal(context.activeConnectionIssue(), 426)
+
+  const sessions = { items: [] }
+  rpc = async () => sessions
+  assert.equal(await context.safeRpc('session.list', {}), sessions)
+  assert.deepEqual(badgeUpdates, [401, 426, null])
+})
+
 for(const file of files){
  test(file+': concurrent subagent queries share one RPC, then refresh normally',async()=>{
   const s=read(file),state={server:'A',token:'one'},jobs=[],calls=[]
@@ -46,8 +95,9 @@ for(const file of files){
   const s=read(file)
   for(const switched of ['connection','ws'])for(const response of ['auth','events']){
    const state={server:'A',token:'one',streamMode:'poll',pollSeq:{mux:0,host:0}},job=deferred(),calls=[]
-   const c=vm.createContext({state,AbortSignal,window:{},CAP:null,clientIdHeaders:()=>({}),apiUrl:p=>state.server+p,
-    captureConnection:()=>{const {server,token}=state;return {valid:()=>state.server===server&&state.token===token}},fetch:()=>job.promise,
+   const c=vm.createContext({state,URLSearchParams,window:{DshNetwork:require('../public/network.js')},
+    getRealtimeStreams:()=>({isPolling:()=>state.streamMode==='poll',pollResult:()=>calls.push('poll')}),connectionHeaders:()=>({}),eventPollUrl:c=>c.server+'/api/events.poll',
+    captureConnection:()=>{const {server,token}=state;return {server,token,valid:()=>state.server===server&&state.token===token}},fetch:()=>job.promise,
     authFailure:()=>calls.push('auth'),toast:()=>calls.push('auth'),t:x=>x,onMuxFrame:()=>calls.push('frame')})
    vm.runInContext(section(s,'async function pollKind('),c)
    const p=c.pollKind('mux');if(switched==='connection')state.server='B';else state.streamMode='ws'
@@ -55,15 +105,34 @@ for(const file of files){
    assert.equal(state.pollSeq.mux,0);assert.equal(calls.length,0)
   }
  })
- test(file+': a new host begins polling immediately and old completion cannot unlock its pending batch',async()=>{
-  const s=read(file),state={server:'A',token:'one',streamMode:'poll',pollSeq:{}},jobs=[]
-  const Network=require('../public/network.js')
-  class TestLoop extends Network.PollLoop { constructor(opts){super({...opts,setTimer:()=>1,clearTimer(){}})} }
-  const c=vm.createContext({state,AbortController,window:{DshNetwork:{PollLoop:TestLoop}},captureConnection:()=>{const server=state.server;return {valid:()=>state.server===server}},pollKind:(kind,signal)=>{const j=deferred();jobs.push({...j,signal});return j.promise}})
-  vm.runInContext('let pollInFlight=null;'+section(s,'async function pollOnce('),c)
-  const old=c.pollOnce();assert.equal(jobs.length,2);await c.pollOnce();assert.equal(jobs.length,2)
-  state.server='B';state.pollSeq={};const current=c.pollOnce();assert.equal(jobs.length,4);assert.equal(jobs[0].signal.aborted,true)
-  jobs[0].resolve();jobs[1].resolve();await old;await c.pollOnce();assert.equal(jobs.length,4)
-  jobs[2].resolve();jobs[3].resolve();await current
- })
+
 }
+
+test('a new host begins polling immediately and old completion cannot unlock its pending batch', async () => {
+  const { PollLoop } = require('../public/network.js')
+  let server = 'A'
+  const jobs = []
+  const loop = new PollLoop({
+    active: () => true,
+    capture: () => { const captured = server; return { valid: () => captured === server } },
+    read: (_kind, signal) => { const job = deferred(); jobs.push({ ...job, signal }); return job.promise },
+    setTimer: () => 1, clearTimer() {}
+  })
+  const old = loop.tick()
+  assert.equal(jobs.length, 2)
+  await loop.tick()
+  assert.equal(jobs.length, 2)
+  server = 'B'
+  const current = loop.tick()
+  assert.equal(jobs.length, 4)
+  assert.equal(jobs[0].signal.aborted, true)
+  jobs[0].resolve()
+  jobs[1].resolve()
+  await old
+  await loop.tick()
+  assert.equal(jobs.length, 4)
+  jobs[2].resolve()
+  jobs[3].resolve()
+  await current
+  loop.stop()
+})

@@ -38,6 +38,7 @@ const os = require('node:os')
 const crypto = require('node:crypto')
 const zlib = require('node:zlib')
 const { pipeline } = require('node:stream')
+const { pipeline: pipelineAsync, finished } = require('node:stream/promises')
 
 // BEGIN GENERATED RELAY HOST
 const embeddedRelayHost = (() => {
@@ -67,34 +68,49 @@ const digest = value => crypto.createHash('sha256').update(value).digest('hex')
 const live = (grant, now = Date.now()) => grant && !grant.revokedAt && grant.expiresAt > now
 const isEarlyTest = grant => grant?.displayPlan === 'early-test' && !grant.plan
 const RENEW_WINDOW = 7 * 86400000
+const SPONSOR_ORDER_WINDOW = 3 * 86400000
+const SPONSOR_PACK_BYTES = 5_000_000_000
+const renewalWindow = (state, grant) => state.sponsorship?.serviceOrders && grant.sponsorPeriods ? SPONSOR_ORDER_WINDOW : RENEW_WINDOW
 const reserved = (row, now) => row.status === 'submitted' || row.status === 'draft' && row.reservedUntil > now
-const holdsSlot = (grant, now) => !grant.revokedAt && (live(grant, now) || grant.plan === 'sponsor-basic' && now <= grant.expiresAt + RENEW_WINDOW)
+function holdsSlot(grant, now, window = RENEW_WINDOW) {
+  if (grant.revokedAt) return false
+  if (live(grant, now)) return true
+  const deadline = grant.expiresAt + window
+  return grant.plan === 'sponsor-basic' && (window === RENEW_WINDOW ? now <= deadline : now < deadline)
+}
+function currentGrant(grant, now) {
+  if (!grant?.sponsorPeriods) return grant
+  const period = grant.sponsorPeriods.findLast(period => period.startsAt <= now)
+  return { ...grant, periodStartsAt: period?.startsAt, expiresAt: period?.expiresAt ?? 0,
+    serviceExpiresAt: grant.expiresAt, packIds: period?.packIds || [] }
+}
 function occupiedSlots(state, now) {
-  const occupied = new Set(state.grants.filter(grant => holdsSlot(grant, now)).map(grant => grant.id))
+  const occupied = new Set(state.grants.filter(grant => holdsSlot(grant, now, renewalWindow(state, grant))).map(grant => grant.id))
   let newDrafts = 0
   for (const row of state.sponsorship?.applications || []) {
-    if (!reserved(row, now)) continue
-    if (row.renewalGrantId) occupied.add(row.renewalGrantId)
+    if (!reserved(row, now) || row.order?.kind === 'packs') continue
+    const grantId = row.orderGrantId || row.renewalGrantId
+    if (grantId) occupied.add(grantId)
     else newDrafts++
   }
   return occupied.size + newDrafts
 }
-const signingText = (nonce, id, role, session = '', e2ee) => Buffer.from(JSON.stringify(
-  e2ee ? ['dsh-relay-e2ee-v1', nonce, id, role, session, e2ee.routeTokenHash, e2ee.policy, ...(e2ee.allowPlain === undefined ? [] : [e2ee.allowPlain]), ...(e2ee.devices === undefined ? [] : [e2ee.devices.map(d => [d.id, d.routeTokenHash, d.expiresAt])])] : ['dsh-relay-v1', nonce, id, role, session]))
-function issueInState(state, { label = '', domain, expiresAt, plan } = {}) {
-  if (state.grants.filter(g => live(g)).length >= state.maxUsers) throw fault('PILOT_FULL', 409)
+const signingText = (nonce, id, role, session = '', e2ee, fileLane = false) => Buffer.from(JSON.stringify(
+  e2ee ? ['dsh-relay-e2ee-v1', nonce, id, role, session, e2ee.routeTokenHash, e2ee.policy, ...(e2ee.allowPlain === undefined ? [] : [e2ee.allowPlain]), ...(e2ee.devices === undefined ? [] : [e2ee.devices.map(d => [d.id, d.routeTokenHash, d.expiresAt])]), ...(fileLane ? ['file-lane-v1'] : [])] : ['dsh-relay-v1', nonce, id, role, session]))
+function issueInState(state, { label = '', domain, expiresAt, plan, now = Date.now() } = {}) {
+  if (state.grants.filter(g => live(g, now)).length >= state.maxUsers) throw fault('PILOT_FULL', 409)
   const id = crypto.randomBytes(8).toString('hex')
   const assigned = hostname(domain || `r-${id}.${state.baseDomain}`)
   if (!assigned.endsWith('.' + state.baseDomain) || assigned === new URL(state.origin).hostname || assigned === state.tunnelHost) throw fault('INVALID_TENANT_DOMAIN')
   if (state.grants.some(g => g.domain === assigned)) throw fault('DOMAIN_ALREADY_ASSIGNED', 409)
   const code = `dsrp_${id}.${crypto.randomBytes(32).toString('base64url')}`
-  const grant = { id, label: String(label).slice(0, 80), domain: assigned, expiresAt, createdAt: Date.now(), codeHash: digest(code), publicKey: null, revokedAt: null, ...(plan ? { plan } : {}) }
+  const grant = { id, label: String(label).slice(0, 80), domain: assigned, expiresAt, createdAt: now, codeHash: digest(code), publicKey: null, revokedAt: null, ...(plan ? { plan } : {}) }
   state.grants.push(grant)
   return { code, grant }
 }
 
 class Registry {
-  constructor(file) { this.file = path.resolve(file) }
+  constructor(file, now = Date.now) { this.file = path.resolve(file); this.now = now }
   read() {
     const state = JSON.parse(fs.readFileSync(this.file, 'utf8'))
     if (state.version !== 1 || !Array.isArray(state.grants)) throw fault('INVALID_REGISTRY', 503)
@@ -138,7 +154,10 @@ class Registry {
       return { code, grant: this.view(grant) }
     })
   }
-  view(g) { return { id: g.id, label: g.label, domain: g.domain, expiresAt: g.expiresAt, state: g.revokedAt ? 'revoked' : !live(g) ? 'expired' : g.publicKey ? 'bound' : 'invited', fingerprint: g.publicKey ? digest(g.publicKey) : null } }
+  view(grant) {
+    const now = this.now(), g = currentGrant(grant, now)
+    return { id: g.id, label: g.label, domain: g.domain, expiresAt: g.expiresAt, state: g.revokedAt ? 'revoked' : !live(g, now) ? 'expired' : g.publicKey ? 'bound' : 'invited', fingerprint: g.publicKey ? digest(g.publicKey) : null }
+  }
   list() { return this.read().grants.map(g => this.view(g)) }
   revoke(id) {
     return this.change(state => {
@@ -149,22 +168,36 @@ class Registry {
     })
   }
   enroll(code, key) {
-    const match = /^dsrp_([a-f0-9]{16})\.[A-Za-z0-9_-]{43}$/.exec(String(code || ''))
+    const match = /^(dsrp|dsra)_([a-f0-9]{16})\.[A-Za-z0-9_-]{43}$/.exec(String(code || ''))
     if (!match) throw fault('INVALID_AUTHORIZATION', 403)
     const normalized = publicKey(key)
     return this.change(state => {
-      const grant = state.grants.find(g => g.id === match[1])
-      if (!live(grant) || !crypto.timingSafeEqual(Buffer.from(grant.codeHash, 'hex'), Buffer.from(digest(code), 'hex'))) throw fault('INVALID_AUTHORIZATION', 403)
+      const grant = state.grants.find(g => g.id === match[2])
+      const now = this.now()
+      const codeHash = digest(code)
+      const matchesHash = hash => /^[a-f0-9]{64}$/.test(hash || '') &&
+        crypto.timingSafeEqual(Buffer.from(hash, 'hex'), Buffer.from(codeHash, 'hex'))
+      const activation = match[1] === 'dsra' ? [grant?.activation, grant?.inboxActivation].find(item => matchesHash(item?.hash)) : null
+      const expected = match[1] === 'dsrp' ? grant?.codeHash : activation?.hash
+      const current = currentGrant(grant, now)
+      if (!live(current, now) || !matchesHash(expected)) throw fault('INVALID_AUTHORIZATION', 403)
+      if (activation && (activation.expiresAt <= now || activation.codeHash !== grant.codeHash)) throw fault('ACTIVATION_FILE_EXPIRED', 409)
       if (grant.publicKey && grant.publicKey !== normalized) throw fault('HOST_ALREADY_BOUND', 409)
       grant.publicKey = normalized
+      // The first bind consumes the grant for all other hosts. The same public
+      // key can recover a lost enrollment reply until the file expires.
       const display = isEarlyTest(grant) ? { displayPlan: 'early-test' } : {}
-      return { grantId: grant.id, domain: grant.domain, expiresAt: grant.expiresAt, publicUrl: `https://${grant.domain}`, ...display, ...(grant.plan === 'sponsor-basic' ? { quotaPeriod: 'month', monthlyLimitBytes: 5_000_000_000, fileTransfer: false } : { dailyLimitBytes: 5_000_000_000 }), timezone: 'Asia/Shanghai', transport: 'https-upgrade', tunnelOrigin: state.origin, tunnelHost: state.tunnelHost, tunnelPort: state.tunnelPort }
+      const packs = current.packIds?.length || 0
+      // Older gateways use this enrollment flag to choose the signed tunnel
+      // policy. File access is instead enabled by authenticated live usage.
+      return { grantId: grant.id, domain: grant.domain, expiresAt: grant.expiresAt, publicUrl: `https://${grant.domain}`, ...display, ...(grant.plan === 'sponsor-basic' ? { quotaPeriod: 'month', monthlyLimitBytes: SPONSOR_PACK_BYTES * (1 + packs), fileTransfer: false } : { dailyLimitBytes: 5_000_000_000 }), timezone: 'Asia/Shanghai', transport: 'https-upgrade', tunnelOrigin: state.origin, tunnelHost: state.tunnelHost, tunnelPort: state.tunnelPort }
     })
   }
-  get(id) { return this.read().grants.find(g => g.id === id) }
+  get(id) { return currentGrant(this.read().grants.find(g => g.id === id), this.now()) }
+  byDomain(domain) { return currentGrant(this.read().grants.find(g => g.domain === domain), this.now()) }
 }
 
-module.exports = { Registry, fault, hostname, publicKey, digest, live, isEarlyTest, signingText, issueInState, occupiedSlots, reserved, holdsSlot, RENEW_WINDOW }
+module.exports = { Registry, fault, hostname, publicKey, digest, live, currentGrant, isEarlyTest, signingText, issueInState, occupiedSlots, reserved, holdsSlot, renewalWindow, SPONSOR_ORDER_WINDOW, SPONSOR_PACK_BYTES, RENEW_WINDOW }
 },
 "./wire.cjs": function(require, module, exports) {
 'use strict'
@@ -250,7 +283,7 @@ function enroll(origin, code, publicKey, ca) {
           let code = 'ENROLLMENT_REJECTED'
           try {
             const candidate = JSON.parse(Buffer.concat(chunks).toString('utf8')).error
-            if (['INVALID_AUTHORIZATION', 'HOST_ALREADY_BOUND', 'REGISTRY_BUSY', 'TRY_LATER', 'INVALID_PUBLIC_KEY', 'INVALID_ENROLLMENT'].includes(candidate)) code = candidate
+            if (['INVALID_AUTHORIZATION', 'ACTIVATION_FILE_EXPIRED', 'HOST_ALREADY_BOUND', 'REGISTRY_BUSY', 'TRY_LATER', 'INVALID_PUBLIC_KEY', 'INVALID_ENROLLMENT'].includes(candidate)) code = candidate
           } catch {}
           return reject(fault(code, response.statusCode))
         }
@@ -297,7 +330,7 @@ class RelayClient extends EventEmitter {
     // waiting for a fresh host->relay handshake. DSH_REMOTE_RELAY_POOL overrides (1-6; the broker
     // parks at most 8). Explicit poolSize from callers (and tests) still wins.
     const configuredPool = Number.isInteger(poolSize) ? poolSize : Number(process.env.DSH_REMOTE_RELAY_POOL)
-    this.poolSize = Math.min(6, Math.max(1, Number.isInteger(configuredPool) ? configuredPool : 6)); this.reconnectMs = reconnectMs
+    this.poolSize = Math.min(6, Math.max(1, Number.isInteger(configuredPool) ? configuredPool : 4)); this.reconnectMs = reconnectMs
     this.context = null; this.running = false; this.timer = null; this.failures = 0; this.controlSocket = null; this.epoch = 0
   }
   async authenticate(role, session = '', context) {
@@ -309,10 +342,15 @@ class RelayClient extends EventEmitter {
       const challenge = await line(socket)
       if (challenge.type !== 'challenge' || !/^[A-Za-z0-9_-]{43}$/.test(challenge.nonce || '')) throw fault('INVALID_CHALLENGE')
       const capability = role === 'control' && this.e2ee ? { routeTokenHash: this.e2ee.routeTokenHash, policy: this.e2ee.policy, ...(this.e2ee.allowPlain === true ? { allowPlain: true } : {}), ...(this.e2ee.devices ? { devices: this.e2ee.devices } : {}) } : undefined
-      const signature = crypto.sign(null, signingText(challenge.nonce, this.grantId, role, session, capability), this.privateKey).toString('base64url')
-      send(socket, { grantId: this.grantId, role, session, signature, ...(capability ? { e2ee: capability } : {}) })
+      const fileLane = !!capability && this.e2ee.fileLane === true && challenge.fileLane === true
+      const signature = crypto.sign(null, signingText(challenge.nonce, this.grantId, role, session, capability, fileLane), this.privateKey).toString('base64url')
+      send(socket, { grantId: this.grantId, role, session, signature, ...(capability ? { e2ee: capability, ...(fileLane ? { fileLane: true } : {}) } : {}) })
       const accepted = await line(socket)
-      if (accepted.type === 'rejected' && accepted.code === 'AUTHORIZATION_INACTIVE') throw fault('AUTHORIZATION_INACTIVE', 403)
+      if (accepted.type === 'rejected') {
+        const error = fault(accepted.code || 'CONNECTION_NOT_ACCEPTED', accepted.code === 'AUTHORIZATION_INACTIVE' ? 403 : 409)
+        if (Number.isFinite(accepted.retryAfterMs)) error.retryAfterMs = Math.min(60000, Math.max(0, accepted.retryAfterMs))
+        throw error
+      }
       if (!this.running || Date.now() >= this.expiresAt || accepted.type !== (role === 'control' ? 'accepted' : 'parked')) throw fault('CONNECTION_NOT_ACCEPTED')
       return { socket, accepted }
     } catch (error) { socket.destroy(); throw error }
@@ -322,6 +360,7 @@ class RelayClient extends EventEmitter {
     if (!this.running) return
     if (Date.now() >= this.expiresAt) { this.stop(); this.emit('status', 'expired'); return }
     let context
+    let retryHint = 0
     const epoch = this.epoch
     try {
       const { socket, accepted } = await this.authenticate('control')
@@ -334,7 +373,10 @@ class RelayClient extends EventEmitter {
       this.emit('status', 'online'); this.refill(context)
       while (this.running && !context.closing) {
         const message = await line(socket, 65000)
-        if (message.type === 'usage') { this.emit('usage', message.usage); continue }
+        if (message.type === 'usage') {
+          if (message.authorization) this.emit('authorization', message.authorization)
+          this.emit('usage', message.usage); continue
+        }
         if (message.type !== 'ping') throw fault('INVALID_CONTROL_MESSAGE')
         if (message.authorization) this.emit('authorization', message.authorization)
         if (message.usage) this.emit('usage', message.usage)
@@ -342,7 +384,10 @@ class RelayClient extends EventEmitter {
       }
     } catch (error) {
       if (error.code === 'AUTHORIZATION_INACTIVE') { this.stop(); this.emit('status', 'authorization-inactive') }
-      else if (this.running) this.emit('status', 'reconnecting')
+      else if (this.running) {
+        this.emit('status', 'reconnecting')
+        retryHint = error.retryAfterMs || 0
+      }
     }
     finally {
       if (context) this.dispose(context)
@@ -352,7 +397,8 @@ class RelayClient extends EventEmitter {
         // socket. Retry quickly for the first minute so recovery does not inherit the
         // exponential backoff of a stale registration.
         const failures = this.failures++
-        const wait = Math.min(failures < 12 ? 5000 : 60000, this.reconnectMs * 2 ** Math.min(failures, 6))
+        const fast = retryHint > 0 && failures < 24 ? retryHint : 0
+        const wait = fast || Math.min(failures < 12 ? 5000 : 60000, this.reconnectMs * 2 ** Math.min(failures, 6))
         this.timer = setTimeout(() => this.connect(), wait)
       }
     }
@@ -366,19 +412,20 @@ class RelayClient extends EventEmitter {
     try {
       const accepted = await this.authenticate('work', context.session, context)
       remote = accepted.socket
+      // Older brokers park without a deadline; keep the legacy 60s wait in that case.
       const start = await line(remote, 60000)
       if (start.type !== 'start' || context.closing || this.context !== context) throw fault('STALE_WORK')
       context.pending--; pending = false
       this.refill(context)
       if (start.transport === 'relay-plain-v1') {
         if (!this.e2ee?.allowPlain || typeof this.e2ee.acceptPlain !== 'function') throw fault('PLAIN_RELAY_NOT_SUPPORTED')
-        this.e2ee.acceptPlain(remote)
+        this.e2ee.acceptPlain(remote, start.fileTraffic === true)
         await new Promise(resolve => remote.once('close', resolve))
         return
       }
       if (start.transport === 'e2ee-v1') {
         if (!this.e2ee) throw fault('E2EE_NOT_CONFIGURED')
-        this.e2ee.accept(remote)
+        this.e2ee.accept(remote, start.fileTraffic === true)
         await new Promise(resolve => remote.once('close', resolve))
         return
       }
@@ -736,7 +783,7 @@ module.exports = { track, contains }
 const http = require('node:http')
 const https = require('node:https')
 const { headersOf } = require('./http-headers.cjs')
-const { basicPolicy, basicBody, imageResponse } = require('./basic-policy.cjs')
+const { basicPolicy, basicBody, basicUploadRequest, fileUploadRequest, imageResponse, relayFileRequest, rejectOverrides } = require('./basic-policy.cjs')
 const { link } = require('./wire.cjs')
 const { fault } = require('./registry.cjs')
 const { FileRate } = require('./file-rate.cjs')
@@ -744,41 +791,55 @@ const { FileRate } = require('./file-rate.cjs')
 // Attached only to authenticated reverse work streams, never a listening port.
 // Access authentication remains owned by the real local gateway.
 class E2eeEndpoint {
-  constructor({ identity, target, policy, expiresAt, devices }) {
+  constructor({ identity, target, policy, expiresAt, devices, allowFiles = () => false, allowSmallUploads = () => false, requireFileLane = () => false }) {
     if (!['standard', 'sponsor-basic'].includes(policy) || !Number.isFinite(expiresAt)) throw fault('E2EE_POLICY_REQUIRED')
     this.policy = policy; this.expiresAt = expiresAt; this.sockets = new Set(); this.active = 0; this.buffered = 0; this.files = 0
     this.devices = devices
+    this.allowFiles = allowFiles
+    this.allowSmallUploads = allowSmallUploads
+    this.requireFileLane = requireFileLane
     this.expiryTimer = setInterval(() => {
       for (const socket of this.sockets) if (Date.now() >= this.expiresAt || socket.deviceId && !this.devices?.active(socket.deviceId)) socket.destroy()
     }, 1000); this.expiryTimer.unref()
-    this.server = https.createServer({ cert: identity.certificate, key: identity.privateKey,
-      minVersion: 'TLSv1.3', maxVersion: 'TLSv1.3', handshakeTimeout: 10000,
-      ALPNProtocols: ['http/1.1'] }, (req, res) => this.proxy(req, res))
     this.target = target
-    this.server.headersTimeout = 15000; this.server.requestTimeout = 120000
-    this.server.maxHeadersCount = 100
-    this.server.on('secureConnection', socket => this.track(socket))
-    this.server.on('tlsClientError', (_, socket) => socket.destroy())
-    this.server.on('upgrade', (req, socket, head) => this.upgrade(req, socket, head))
-    this.plainServer = http.createServer((req, res) => this.proxy(req, res))
-    this.plainServer.headersTimeout = 15000; this.plainServer.requestTimeout = 120000; this.plainServer.maxHeadersCount = 100
-    this.plainServer.on('upgrade', (req, socket, head) => this.upgrade(req, socket, head))
+    this.servers = [false, true].map(fileTraffic => {
+      const request = (req, res) => this.proxy(req, res, fileTraffic)
+      const secure = https.createServer({ cert: identity.certificate, key: identity.privateKey,
+        minVersion: 'TLSv1.3', maxVersion: 'TLSv1.3', handshakeTimeout: 10000,
+        ALPNProtocols: ['http/1.1'] }, request)
+      secure.on('secureConnection', socket => this.track(socket))
+      secure.on('tlsClientError', (_, socket) => socket.destroy())
+      const plain = http.createServer(request)
+      for (const server of [secure, plain]) {
+        server.headersTimeout = 15000; server.requestTimeout = 120000; server.maxHeadersCount = 100
+        server.on('upgrade', (req, socket, head) => this.upgrade(req, socket, head, fileTraffic))
+      }
+      return { secure, plain }
+    })
   }
   track(socket) { this.sockets.add(socket); socket.on('error', () => {}); socket.once('close', () => this.sockets.delete(socket)) }
-  accept(socket) {
+  accept(socket, fileTraffic = false) {
     if (Date.now() >= this.expiresAt || this.sockets.size >= 64) return socket.destroy()
-    this.track(socket); this.server.emit('connection', socket); socket.resume()
+    this.track(socket); this.servers[Number(fileTraffic)].secure.emit('connection', socket); socket.resume()
   }
-  acceptPlain(socket) {
+  acceptPlain(socket, fileTraffic = false) {
     if (Date.now() >= this.expiresAt || this.sockets.size >= 64) return socket.destroy()
-    this.track(socket); this.plainServer.emit('connection', socket); socket.resume()
+    this.track(socket); this.servers[Number(fileTraffic)].plain.emit('connection', socket); socket.resume()
   }
-  check(req, upgrade = false) {
+  check(req, upgrade = false, fileTraffic = false) {
     if (!req.url.startsWith('/') || req.url.startsWith('//')) throw fault('INVALID_REQUEST_TARGET')
     if (Date.now() >= this.expiresAt) throw fault('AUTHORIZATION_INACTIVE', 403)
     if (this.devices) req.socket.deviceId = this.devices.authorize(req.headers['x-dsh-relay-device'])
     if (this.active >= 32) throw fault('HOST_BUSY', 503)
     if (this.policy !== 'sponsor-basic') return null
+    if (!upgrade && ((this.allowFiles() && relayFileRequest(req)) || (this.allowSmallUploads() && basicUploadRequest(req)))) {
+      rejectOverrides(req)
+      const upload = fileUploadRequest(req)
+      if (fileTraffic && !upload) throw fault('FILE_TRANSFER_NOT_ALLOWED', 403)
+      if (upload && !fileTraffic && !this.allowFiles() && this.requireFileLane()) throw fault('FILE_QUOTA_ROUTE_REQUIRED', 403)
+      return 'file'
+    }
+    if (fileTraffic) throw fault('FILE_TRANSFER_NOT_ALLOWED', 403)
     const mode = basicPolicy(req)
     if (upgrade && (mode || req.method !== 'GET' || !/^\/api\/events\.(?:mux|host)(?:\?|$)/.test(req.url))) throw fault('FILE_TRANSFER_NOT_ALLOWED', 403)
     return mode
@@ -792,7 +853,7 @@ class E2eeEndpoint {
     request.setTimeout(120000, () => request.destroy())
     return request
   }
-  async proxy(req, res) {
+  async proxy(req, res, fileTraffic) {
     let request, counted = false, buffered = false, file = false, upload, download
     const release = () => {
       if (counted) { counted = false; this.active-- }; if (buffered) { buffered = false; this.buffered-- }
@@ -805,19 +866,19 @@ class E2eeEndpoint {
       res.end(JSON.stringify({ error: error.code || 'HOST_CONNECTION_LOST' }))
     }
     try {
-      const mode = this.check(req)
+      const mode = this.check(req, false, fileTraffic)
       const pathname = new URL(req.url, 'http://relay.invalid').pathname
-      if (!mode && (pathname === '/fs' || pathname.startsWith('/fs/'))) {
+      if (mode === 'file' || !mode && (pathname === '/fs' || pathname.startsWith('/fs/'))) {
         if (this.files >= 2) throw fault('FILE_TRANSFER_BUSY', 429)
         this.files++; file = true
       }
-      if (this.policy === 'sponsor-basic' && (mode || req.method === 'POST' && req.url.startsWith('/api/'))) {
+      if (this.policy === 'sponsor-basic' && !file && (mode || req.method === 'POST' && req.url.startsWith('/api/'))) {
         if (this.buffered >= 4) throw fault('HOST_BUSY', 503)
         this.buffered++; buffered = true
       }
       this.active++; counted = true
       res.once('close', release); res.once('finish', release)
-      const body = this.policy === 'sponsor-basic' ? await basicBody(req) : null
+      const body = this.policy === 'sponsor-basic' && !file ? await basicBody(req) : null
       if (res.destroyed || req.aborted) { release(); return }
       request = this.request(req, false)
       req.once('aborted', () => request.destroy())
@@ -829,7 +890,7 @@ class E2eeEndpoint {
           // This is an authenticated public read. A metadata write failure must not interrupt it.
           try { this.devices.rememberPublicAccess(req.socket.deviceId) } catch {}
         }
-        if (mode) { void imageResponse(response, res, mode); return }
+        if (mode && !file) { void imageResponse(response, res, mode); return }
         res.writeHead(response.statusCode, headersOf(response.headers))
         response.on('error', () => res.destroy())
         if (file) {
@@ -842,7 +903,7 @@ class E2eeEndpoint {
       } else req.pipe(request)
     } catch (error) { request?.destroy(); fail(error) }
   }
-  upgrade(req, socket, head) {
+  upgrade(req, socket, head, fileTraffic) {
     let request, counted = false
     const release = () => { if (counted) { counted = false; this.active-- } }
     const fail = error => {
@@ -851,7 +912,7 @@ class E2eeEndpoint {
     }
     try {
       if (String(req.headers.upgrade).toLowerCase() !== 'websocket' || req.method !== 'GET') throw fault('INVALID_UPGRADE')
-      this.check(req, true); this.active++; counted = true
+      this.check(req, true, fileTraffic); this.active++; counted = true
       socket.once('close', () => { release(); request?.destroy() })
       request = this.request(req, true); request.on('error', fail)
       request.on('response', response => {
@@ -868,7 +929,7 @@ class E2eeEndpoint {
       request.end()
     } catch (error) { fail(error) }
   }
-  close() { clearInterval(this.expiryTimer); for (const socket of this.sockets) socket.destroy(); this.server.close(); this.plainServer.close() }
+  close() { clearInterval(this.expiryTimer); for (const socket of this.sockets) socket.destroy(); for (const { secure, plain } of this.servers) { secure.close(); plain.close() } }
 }
 module.exports = { E2eeEndpoint }
 },
@@ -917,6 +978,63 @@ module.exports = { FileRate }
 const { fault } = require('./registry.cjs')
 const IMAGE = /^image\/(?:png|jpeg|gif|webp)$/
 const IMAGE_MAX = 12 * 1024 * 1024
+const BASIC_UPLOAD_BYTES = 5_000_000
+const ROUTING_OVERRIDES = ['x-http-method', 'x-http-method-override', 'x-method-override', 'x-original-url', 'x-rewrite-url', 'x-forwarded-uri', 'x-forwarded-prefix']
+function rejectOverrides(req) {
+  if (ROUTING_OVERRIDES.some(name => Object.hasOwn(req.headers, name))) throw fault('RELAY_ROUTING_OVERRIDE_NOT_ALLOWED', 403)
+}
+const FILE_READS = new Set(['/fs/list', '/fs/file', '/fs/preview', '/fs/upload-probe', '/fs/inbox-file',
+  '/api/session-file', '/remote/api/session-file', '/api/file-inbox'])
+const FILE_WRITES = new Set(['/fs/upload', '/fs/mkdir', '/fs/upload-control', '/api/file-inbox'])
+function relayFileRequest(req) {
+  const route = req.url.split('?', 1)[0]
+  if (req.method === 'OPTIONS') return FILE_READS.has(route) || FILE_WRITES.has(route)
+  return (req.method === 'GET' || req.method === 'HEAD') && FILE_READS.has(route) ||
+    req.method === 'POST' && FILE_WRITES.has(route)
+}
+
+function exactQuery(query, required, optional = []) {
+  return required.every(name => query.getAll(name).length === 1)
+    && [...query.keys()].every(name => required.includes(name) || optional.includes(name) && query.getAll(name).length === 1)
+}
+
+function fileUploadRequest(req) {
+  return req.method === 'POST' && req.url.split('?', 1)[0] === '/fs/upload'
+}
+function basicUploadRequest(req) {
+  const route = req.url.split('?', 1)[0]
+  const preflight = req.method === 'OPTIONS'
+  const method = preflight ? req.headers['access-control-request-method'] : req.method
+  const length = req.headers['content-length']
+  if (req.headers['transfer-encoding']) return false
+  const empty = length === undefined || length === '0'
+  if (route === '/fs/list') return method === 'GET' && empty
+  if (!['/fs/upload', '/fs/upload-probe', '/fs/upload-control'].includes(route)) return false
+  const query = new URL(req.url, 'http://relay.invalid').searchParams
+  const fileTarget = ['path', 'name', 'session']
+  if (route === '/fs/upload-probe') {
+    return method === 'GET' && empty && exactQuery(query, fileTarget, ['size'])
+  }
+  if (method !== 'POST') return false
+  if (route === '/fs/upload-control') {
+    return empty && exactQuery(query, [...fileTarget, 'action']) && query.get('action') === 'cancel'
+  }
+  const chat = query.has('chatSessionId')
+  if (chat) {
+    if (!exactQuery(query, ['chatSessionId', 'fileName', 'uploadId', 'size', 'offset'])
+        || !query.get('chatSessionId') || !query.get('fileName') || !/^[a-f0-9]{32}$/.test(query.get('uploadId'))) return false
+  } else if (!exactQuery(query, [...fileTarget, 'size', 'offset'], ['finish', 'sha256', 'overwrite'])
+      || fileTarget.some(key => !query.get(key))) return false
+  const size = Number(query.get('size')), offset = Number(query.get('offset'))
+  if (!/^\d+$/.test(query.get('size')) || !/^\d+$/.test(query.get('offset'))
+      || !Number.isSafeInteger(size) || !Number.isSafeInteger(offset) || offset > size) return false
+  if (size > BASIC_UPLOAD_BYTES) throw fault(chat ? 'BASIC_CHAT_UPLOAD_TOO_LARGE' : 'BASIC_UPLOAD_TOO_LARGE', 413)
+  if (preflight) return empty
+  const type = req.headers['content-type']
+  return (type === 'application/octet-stream' || !chat && type === undefined) && /^\d+$/.test(length || '')
+    && Number(length) <= size - offset && (!chat || Number(length) > 0 || size === 0)
+}
+
 function basicPolicy(req) {
   const url = new URL(req.url, 'http://relay.invalid')
   let route
@@ -925,7 +1043,7 @@ function basicPolicy(req) {
   if (route === '/fs/file' && ['GET', 'HEAD'].includes(req.method)
       && url.searchParams.getAll('path').length === 1 && /\.(?:png|jpe?g|gif|webp)$/i.test(url.searchParams.get('path')) && !req.headers.range) return 'image'
   if (route === '/fs' || route.startsWith('/fs/') || /^\/(?:remote\/)?(?:admin\/)?api\/(?:session-file|file-inbox)(?:\/|$)/.test(route)
-      || /^\/api\/(?:session[./]export|attachments?(?:[./]|$)|files?(?:[./]|$))/.test(route)) throw fault('FILE_TRANSFER_NOT_ALLOWED', 403)
+      || /^\/api\/(?:session[./](?:export|uploadFile(?:Binary)?)|fileUploads[./]upload|attachments?(?:[./]|$)|files?(?:[./]|$))/i.test(route)) throw fault('FILE_TRANSFER_NOT_ALLOWED', 403)
   if (route === '/api/session.attachment') return 'attachment'
   return null
 }
@@ -934,7 +1052,7 @@ async function imageResponse(response, res, mode) {
     response.destroy()
     if (res.headersSent) return res.destroy()
     res.writeHead(403, { 'content-type': 'application/json', 'cache-control': 'no-store' })
-    res.end(JSON.stringify({ error: 'FILE_TRANSFER_NOT_ALLOWED', message: '基础中转不支持文件传输，仅允许对话图片预览。' }))
+    res.end(JSON.stringify({ error: 'FILE_TRANSFER_NOT_ALLOWED', message: '此接口仅支持预览对话图片。' }))
   }
   // Buffer only bounded image responses. No arbitrary file bytes reach the browser first.
   try {
@@ -974,7 +1092,7 @@ async function basicBody(req) {
   if (url.pathname === '/api/operations' && /^(?:session[./](?:attachment|export)|files?[./])/.test(String(value?.method))) throw fault('FILE_TRANSFER_NOT_ALLOWED', 403)
   return raw
 }
-module.exports = { basicPolicy, imageResponse, basicBody }
+module.exports = { BASIC_UPLOAD_BYTES, basicPolicy, imageResponse, basicBody, basicUploadRequest, fileUploadRequest, relayFileRequest, rejectOverrides }
 },
 "./host.cjs": function(require, module, exports) {
 'use strict'
@@ -987,6 +1105,7 @@ const { loadIdentity, HOSTNAME } = require('./e2ee-identity.cjs')
 const { createPairing } = require('./e2ee-channel.cjs')
 const { E2eeEndpoint } = require('./e2ee-endpoint.cjs')
 const { DeviceStore } = require('./e2ee-devices.cjs')
+const { BASIC_UPLOAD_BYTES } = require('./basic-policy.cjs')
 const DEFAULT_ORIGIN = 'https://relay-pilot.blankalwaysgoeson.site'
 
 // Runs inside the gateway process: no launcher, scheduled task or runtime install.
@@ -1011,21 +1130,39 @@ class RelayHost {
     finally { try { fs.unlinkSync(temp) } catch {} }
     this.config = config
   }
+  e2eeAllowed(daily = this.daily) {
+    if (!this.config) return false
+    // Basic monthly relay has no encrypted entry. Data packs opt in explicitly.
+    if (this.config.quotaPeriod !== 'month') return true
+    return daily?.fileTransfer === true || this.config.dataPack === true
+  }
+  regularQuotaAvailable() {
+    return this.daily?.remainingBytes > 0 && this.daily.resetsAt > Date.now()
+  }
+  fullFileAccess() {
+    return this.daily?.fileTransfer === true && this.daily.resetsAt > Date.now()
+  }
+  uploadLimit(req) {
+    return this.isRelayRequest(req) && this.config?.quotaPeriod === 'month' && !this.fullFileAccess()
+      ? BASIC_UPLOAD_BYTES : null
+  }
   status() {
     const config = this.config
     let phase = this.phase
+    const e2eeAllowed = this.e2eeAllowed()
     if (config && Date.now() >= config.expiresAt) phase = 'expired'
-    else if (config?.enabled && this.daily?.exhausted) phase = 'quota-exceeded'
+    else if (config?.enabled && this.daily?.exhausted && (this.e2eeEnabled || !this.daily.fallbackRemainingBytes)) phase = 'quota-exceeded'
     else if (config?.enabled && this.daily?.unavailable) phase = 'quota-unavailable'
     return { supported: true, enabled: !!config?.enabled, configured: !!config, phase,
       publicUrl: config?.publicUrl || '', expiresAt: config?.expiresAt || null,
       ...(config?.displayPlan === 'early-test' ? { displayPlan: 'early-test' } : {}),
       fingerprint: config?.fingerprint || '', daily: this.daily, usageUpdatedAt: this.updatedAt,
       quotaPending: !!config?.enabled && !this.daily, error: this.error,
-      quotaPeriod: config?.quotaPeriod || 'day', fileTransfer: config?.fileTransfer !== false,
-      monthlyLimitBytes: config?.monthlyLimitBytes || null,
-      e2ee: { enabled: this.e2eeEnabled, configured: !!this.endpoint, fingerprint: this.e2eeFingerprint, deviceCount: this.devices?.routes().length || 0 },
-      server: this.origin, busy: this.busy, legacyAvailable: !config && !!this.legacy() }
+      quotaPeriod: config?.quotaPeriod || 'day', fileTransfer: config?.quotaPeriod === 'month' ? this.daily?.fileTransfer === true : config?.fileTransfer !== false,
+      monthlyLimitBytes: config?.quotaPeriod === 'month' ? this.daily?.limitBytes || config.monthlyLimitBytes : null,
+      e2ee: { allowed: e2eeAllowed, enabled: e2eeAllowed && this.e2eeEnabled, configured: e2eeAllowed && !!this.endpoint, fingerprint: e2eeAllowed ? this.e2eeFingerprint : '', deviceCount: e2eeAllowed ? this.devices?.routes().length || 0 : 0 },
+      server: this.origin, busy: this.busy, legacyAvailable: !config && !!this.legacy(),
+      activationImport: true, ...(config?.activationId ? { activationId: config.activationId } : {}) }
   }
   legacy() {
     try {
@@ -1041,22 +1178,26 @@ class RelayHost {
   }
   start() {
     this.stop()
+    this.daily = null
     if (!this.config || !fs.existsSync(this.keyFile)) throw fault('HOST_NOT_CONFIGURED', 409)
     if (this.config.expiresAt <= Date.now()) { this.phase = 'expired'; return }
     // Only the operator-configured service is allowed, never a target supplied by a browser.
     if (this.config.tunnelOrigin !== this.origin) throw fault('RELAY_SERVER_MISMATCH', 409)
-    this.e2eeEnabled = this.e2eeOverride ?? (this.config.e2eeEnabled === true)
+    this.e2eeEnabled = this.e2eeAllowed() && (this.e2eeOverride ?? (this.config.e2eeEnabled === true))
     let e2ee
     if (this.e2eeEnabled) {
       const identity = loadIdentity(this.root)
       this.devices = new DeviceStore(this.root, identity)
-      const policy = this.config.quotaPeriod === 'month' && this.config.fileTransfer === false ? 'sponsor-basic'
+      const policy = this.config.quotaPeriod === 'month' ? 'sponsor-basic'
         : this.config.quotaPeriod !== 'month' && Number(this.config.dailyLimitBytes) > 0 ? 'standard' : null
       if (!policy) throw fault('E2EE_POLICY_REQUIRED')
       const { gatewayAddress } = require('./client.cjs')
-      this.endpoint = new E2eeEndpoint({ identity, target: gatewayAddress(this.gateway), policy, expiresAt: this.config.expiresAt, devices: this.devices })
+      this.endpoint = new E2eeEndpoint({ identity, target: gatewayAddress(this.gateway), policy, expiresAt: this.config.expiresAt, devices: this.devices,
+        allowFiles: () => this.fullFileAccess(), allowSmallUploads: () => this.regularQuotaAvailable(),
+        requireFileLane: () => Number(this.daily?.basicReserveBytes) > 0 })
       const endpoint = this.endpoint
-      e2ee = { routeTokenHash: crypto.createHash('sha256').update(identity.routeToken).digest('hex'), devices: this.devices.routes(), policy, allowPlain: true, accept: socket => endpoint.accept(socket), acceptPlain: socket => endpoint.acceptPlain(socket) }
+      e2ee = { routeTokenHash: crypto.createHash('sha256').update(identity.routeToken).digest('hex'), devices: this.devices.routes(), policy, allowPlain: true, fileLane: true,
+        accept: (socket, fileTraffic) => endpoint.accept(socket, fileTraffic), acceptPlain: (socket, fileTraffic) => endpoint.acceptPlain(socket, fileTraffic) }
       const pairing = createPairing(identity.certificate, HOSTNAME)
       this.e2eeFingerprint = pairing.fingerprint
       // Shared prototype credentials are no longer usable or exported.
@@ -1066,11 +1207,13 @@ class RelayHost {
     this.client = client; this.phase = 'connecting'; this.error = ''
     client.on('status', status => { if (this.client === client) this.phase = status })
     client.on('authorization', authorization => {
-      if (this.client !== client || this.config?.quotaPeriod === 'month' || authorization.displayPlan !== 'early-test') return
+      if (this.client !== client) return
+      const monthly = this.config?.quotaPeriod === 'month'
+      if (!monthly && authorization.displayPlan !== 'early-test') return
       const { expiresAt } = authorization
       if (!Number.isSafeInteger(expiresAt) || expiresAt <= Date.now() || expiresAt > 8.64e15) return
-      if (this.config.displayPlan !== 'early-test' || this.config.expiresAt !== expiresAt) {
-        try { this.save({ ...this.config, displayPlan: 'early-test', expiresAt }) }
+      if (!monthly && this.config.displayPlan !== 'early-test' || this.config.expiresAt !== expiresAt) {
+        try { this.save({ ...this.config, ...(!monthly ? { displayPlan: 'early-test' } : {}), expiresAt }) }
         catch { this.error = 'LOCAL_STATE_WRITE_FAILED'; return }
       }
       client.expiresAt = expiresAt
@@ -1079,6 +1222,17 @@ class RelayHost {
     client.on('usage', daily => {
       if (this.client !== client) return
       this.daily = daily; this.updatedAt = Date.now()
+      if (this.config?.quotaPeriod === 'month' && typeof daily?.fileTransfer === 'boolean' && this.config.dataPack !== daily.fileTransfer) {
+        try { this.save({ ...this.config, dataPack: daily.fileTransfer }) } catch {}
+      }
+      if (this.e2eeEnabled && !this.e2eeAllowed()) {
+        this.e2eeEnabled = false
+        queueMicrotask(() => {
+          if (this.client === client && this.config?.enabled) {
+            try { this.start() } catch { this.phase = 'error'; this.error = 'LOCAL_STATE_INVALID' }
+          }
+        })
+      }
     })
     client.start()
   }
@@ -1092,6 +1246,7 @@ class RelayHost {
   async changeDevice(value) {
     if (this.busy) throw fault('RELAY_OPERATION_BUSY',409)
     if (!this.config) throw fault('HOST_NOT_CONFIGURED',409)
+    if (!this.e2eeAllowed() && ['enable-encryption','rotate-identity','create-device'].includes(value.action)) throw fault('E2EE_PLAN_REQUIRED',409)
     if (this.e2eeOverride === false && ['enable-encryption','rotate-identity'].includes(value.action)) throw fault('E2EE_DISABLED_BY_POLICY',409)
     this.busy = true
     try {
@@ -1124,7 +1279,7 @@ class RelayHost {
       return this.deviceStatus()
     } finally {this.busy=false}
   }
-  async change(action, key) {
+  async change(action, key, activationId) {
     if (this.busy) throw fault('RELAY_OPERATION_BUSY', 409)
     this.busy = true
     try {
@@ -1146,8 +1301,14 @@ class RelayHost {
         fs.writeFileSync(path.join(this.legacyRoot,'stop.request'),'stop\n',{mode:0o600})
         await new Promise(resolve=>setTimeout(resolve,700))
         this.start()
-      } else if (action === 'enroll') {
-        if (!/^dsrp_[a-f0-9]{16}\.[A-Za-z0-9_-]{43}$/.test(String(key || '').trim())) throw fault('INVALID_AUTHORIZATION', 400)
+      } else if (action === 'enroll' || action === 'activate-file') {
+        const code = String(key || '').trim()
+        const imported = action === 'activate-file'
+        const match = (imported ? /^dsra_([a-f0-9]{16})\.[A-Za-z0-9_-]{43}$/ : /^dsrp_([a-f0-9]{16})\.[A-Za-z0-9_-]{43}$/).exec(code)
+        if (!match) throw fault('INVALID_AUTHORIZATION', 400)
+        if (imported && this.config && this.config.grantId !== match[1]) throw fault('HOST_ALREADY_CONFIGURED', 409)
+        const activationHash = imported ? crypto.createHash('sha256').update(code).digest('hex') : null
+        if (activationHash && this.config?.activationHash === activationHash && this.config.enabled) return this.status()
         fs.mkdirSync(this.root, { recursive: true, mode: 0o700 })
         if (!fs.existsSync(this.keyFile)) {
           const pair = crypto.generateKeyPairSync('ed25519')
@@ -1155,12 +1316,13 @@ class RelayHost {
         }
         const privateKey = crypto.createPrivateKey(fs.readFileSync(this.keyFile))
         const publicKey = crypto.createPublicKey(privateKey).export({ format: 'pem', type: 'spki' }).toString()
-        const config = await enroll(this.origin, key.trim(), publicKey, this.ca)
+        const config = await enroll(this.origin, code, publicKey, this.ca)
         // Construct before replacing a working configuration; a malformed response cannot disable it.
         new RelayClient({ ...config, gateway: this.gateway, privateKey: privateKey.export({ format: 'pem', type: 'pkcs8' }), ca: this.ca })
         if (config.tunnelOrigin !== this.origin || new URL(config.publicUrl).protocol !== 'https:') throw fault('INVALID_SERVER_RESPONSE', 502)
         this.save({ ...config, fingerprint: crypto.createHash('sha256').update(publicKey).digest('hex'), enabled: true,
-          e2eeEnabled: this.e2eeOverride ?? (this.config ? this.e2eeEnabled : true) })
+          e2eeEnabled: this.e2eeOverride ?? (this.config ? this.e2eeEnabled : false),
+          ...(imported ? { activationId, activationHash } : {}) })
         this.daily = null; this.updatedAt = null; this.start()
       } else if (action === 'enable') {
         if (!this.config) throw fault('HOST_NOT_CONFIGURED', 409)
@@ -1626,6 +1788,7 @@ let UPSTREAM_HOSTNAME = UPSTREAM.hostname.replace(/^\[|\]$/g, '')
 let UPSTREAM_TRANSPORT = UPSTREAM.protocol === 'https:' ? https : http
 let UPSTREAM_PORT = Number(UPSTREAM.port) || (UPSTREAM.protocol === 'https:' ? 443 : 80)
 let UPSTREAM_AUTHORITY = `${UPSTREAM.hostname}${UPSTREAM.port ? ':' + UPSTREAM.port : ''}`
+let upstreamReadScope = new AbortController()
 /** Point the gateway at another loopback DSH origin without restarting the process. */
 function applyUpstream(value) {
   let next
@@ -1634,19 +1797,108 @@ function applyUpstream(value) {
   if (next.username || next.password || next.search || next.hash) return null
   const host = next.hostname.replace(/^\[|\]$/g, '')
   if (!['127.0.0.1', 'localhost', '::1'].includes(host)) return null
+  if (next.origin === UPSTREAM.origin) return UPSTREAM.origin
+  stopCompatibleEventCollectors()
+  upstreamReadScope.abort(new Error('DSH upstream changed'))
+  upstreamReadScope = new AbortController()
   UPSTREAM = new URL(next.origin)
   UPSTREAM_HOSTNAME = UPSTREAM.hostname.replace(/^\[|\]$/g, '')
   UPSTREAM_TRANSPORT = UPSTREAM.protocol === 'https:' ? https : http
   UPSTREAM_PORT = Number(UPSTREAM.port) || (UPSTREAM.protocol === 'https:' ? 443 : 80)
   UPSTREAM_AUTHORITY = `${UPSTREAM.hostname}${UPSTREAM.port ? ':' + UPSTREAM.port : ''}`
   upstreamApiFlavor = 'unknown'
+  upstreamApiAuthRejected = false
   upstreamApiFlavorProbe = null
   upstreamApiFlavorCheckedAt = 0
   healthProbeState = { ok: false, reachable: false, status: 0, checkedAt: 0, error: '' }
-  try { void startCompatibleEventCollectors().catch(() => {}) } catch {}
+  healthProbeTask = null
   try { void loginAutostart.refresh().catch(() => {}) } catch {}
   void refreshHealthProbe(true).catch(() => {})
   return UPSTREAM.origin
+}
+// DSH desktop binds a fresh random loopback port on every launch. A gateway that
+// started before DSH (Windows logon autostart) therefore holds the previous
+// session's origin, and the plugin hot swap is the only thing that used to correct
+// it. The plugin writes the live origin to the launch config on every apply, so a
+// dead upstream can be repaired without waiting for a client request.
+const UPSTREAM_DISCOVERY_MS = durationEnv('GATEWAY_UPSTREAM_DISCOVERY_MS', 2000, 500, 60000)
+const UPSTREAM_STARTING_GRACE_MS = durationEnv('GATEWAY_UPSTREAM_STARTING_GRACE_MS', 60000, 5000, 10 * 60 * 1000)
+let upstreamSource = 'env'
+let upstreamEverReachable = false
+let upstreamDiscoveryTask = null
+let upstreamDiscoveryAt = 0
+
+/** Loopback origin recorded by the plugin for the DSH instance that last started. */
+function launchUpstreamHint() {
+  try {
+    const stat = fs.statSync(DSH_LAUNCH_FILE)
+    if (!stat.isFile() || stat.size > 64 * 1024) return ''
+    const config = JSON.parse(fs.readFileSync(DSH_LAUNCH_FILE, 'utf8'))
+    const value = typeof config?.upstream === 'string' ? config.upstream.trim() : ''
+    if (!value || value.length > 200) return ''
+    const url = new URL(value)
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return ''
+    if (url.username || url.password || url.search || url.hash) return ''
+    if (!['127.0.0.1', 'localhost', '::1'].includes(url.hostname.replace(/^\[|\]$/g, ''))) return ''
+    if (!Number(url.port)) return ''
+    return url.origin
+  } catch { return '' }
+}
+
+async function originAnswers(origin) {
+  try {
+    // Deliberately without the DSH session cookie: this only proves a listener,
+    // and a squatter on a recycled loopback port must never receive credentials.
+    const response = await fetch(new URL(DSH_HEALTH_PATH, origin), {
+      signal: AbortSignal.timeout(1500),
+      redirect: 'manual',
+      cache: 'no-store',
+    })
+    void response.body?.cancel().catch(() => {})
+    // Any answer below 5xx proves a listener; the health probe grades it properly.
+    return response.status < 500
+  } catch { return false }
+}
+
+/** Adopt the launch-config origin when the configured upstream is dead. */
+function discoverUpstream(reason = '') {
+  if (upstreamDiscoveryTask) return upstreamDiscoveryTask
+  if (Date.now() - upstreamDiscoveryAt < UPSTREAM_DISCOVERY_MS) return Promise.resolve(false)
+  upstreamDiscoveryAt = Date.now()
+  const task = (async () => {
+    const candidate = launchUpstreamHint()
+    if (!candidate || candidate === UPSTREAM.origin) return false
+    if (!await originAnswers(candidate)) return false
+    if (candidate === UPSTREAM.origin) return false
+    const applied = applyUpstream(candidate)
+    if (!applied) return false
+    upstreamSource = 'launch-file'
+    recordCompatibility('upstream-discovery', { reason, status: 200 })
+    console.log('[upstream] 采用 DSH 启动配置: ' + applied)
+    return true
+  })().catch(() => false).finally(() => { if (upstreamDiscoveryTask === task) upstreamDiscoveryTask = null })
+  upstreamDiscoveryTask = task
+  return task
+}
+
+function watchDshLaunchFile() {
+  try {
+    const watcher = fs.watch(path.dirname(DSH_LAUNCH_FILE), { persistent: false }, (_event, file) => {
+      if (file && file !== path.basename(DSH_LAUNCH_FILE)) return
+      void discoverUpstream('launch-file')
+    })
+    watcher.on('error', () => watcher.close())
+  } catch {}
+}
+
+function upstreamPhase() {
+  if (!healthProbeState.checkedAt) return 'checking'
+  if (healthProbeState.ok) return 'ready'
+  if (healthProbeState.reachable) return 'http-error'
+  if (healthProbeState.code === 'DSH_PROBE_TIMEOUT') return 'timeout'
+  if (upstreamEverReachable) return 'unreachable'
+  // Never answered since this process started: DSH is still booting, not hung.
+  return Date.now() - STARTED_AT < UPSTREAM_STARTING_GRACE_MS ? 'starting' : 'stopped'
 }
 const DSH_HEALTH_PATH = String(process.env.DSH_HEALTH_PATH || '/').startsWith('/')
   ? String(process.env.DSH_HEALTH_PATH || '/')
@@ -1682,6 +1934,31 @@ function dshUpstreamCookie() {
   } catch {
     return ''
   }
+}
+
+function watchUpstreamCookie() {
+  let lastCookie = dshUpstreamCookie()
+  try {
+    const watcher = fs.watch(path.dirname(DSH_UPSTREAM_COOKIE_FILE), { persistent: false }, (_event, file) => {
+      if (file && file !== path.basename(DSH_UPSTREAM_COOKIE_FILE)) return
+      const cookie = dshUpstreamCookie()
+      if (cookie === lastCookie) return
+      lastCookie = cookie
+      if (!cookie) return
+      const upstream = UPSTREAM
+      if (upstreamApiFlavor === 'unknown' || !healthProbeState.ok) {
+        healthProbeTask = null
+        void refreshHealthProbe(true)
+      }
+      // A probe already on the wire may still be using the previous cookie.
+      void Promise.resolve(upstreamApiFlavorProbe).then(async () => {
+        if (UPSTREAM !== upstream) return
+        if (upstreamApiFlavor === 'unknown') await startCompatibleEventCollectors()
+        if (UPSTREAM === upstream) reconnectUpstreamCollectors()
+      }).catch(() => {})
+    })
+    watcher.on('error', () => watcher.close())
+  } catch {} // Unsupported file watches still have the background probe.
 }
 
 function dshUpstreamHeaders(base = {}) {
@@ -1756,12 +2033,15 @@ const VERSION = gatewayVersion()
 const PROTOCOL_VERSION = 1
 const CAPABILITIES = Object.freeze({
   wsTicket: 1,
+  streamContinuity: 2,
   eventPolling: 1,
+  eventsStream: 1,
   eventEpoch: 1,
   operations: 1,
   sessionContinuation: 1,
   cloudRelay: 1,
   workspaceFiles: 2,
+  chatFileUpload: 1,
   fileInbox: 1,
   imagePromptTransport: 1,
   dshLifecycle: DSH_CONTROL_SUPPORT.supported ? 2 : 0,
@@ -1817,7 +2097,11 @@ const FS_ROOTS = process.env.DSH_REMOTE_FS_ROOT
   : fsDefaultRoots(process.platform, FS_DEFAULT_ROOT, root => fs.statSync(root).isDirectory())
 const FS_WINDOWS_DEFAULT = process.platform === 'win32' && !process.env.DSH_REMOTE_FS_ROOT
 const FS_WORKSPACE_CACHE_MS = durationEnv('DSH_REMOTE_FS_WORKSPACE_CACHE_MS', 15_000, 1000, 10 * 60_000)
-const FS_MAX_UPLOAD = Number(process.env.DSH_REMOTE_FS_MAX_UPLOAD) || 2 * 1024 * 1024 * 1024
+const configuredFsUpload = Number(process.env.DSH_REMOTE_FS_MAX_UPLOAD)
+const FS_MAX_UPLOAD = Number.isSafeInteger(configuredFsUpload) && configuredFsUpload > 0 ? configuredFsUpload : 2 * 1024 * 1024 * 1024
+function filePageUploadLimit(req) {
+  return Math.min(FS_MAX_UPLOAD, relayHost.uploadLimit(req) ?? FS_MAX_UPLOAD)
+}
 const FS_UPLOAD_TTL_MS = durationEnv('DSH_REMOTE_FS_UPLOAD_TTL_MS', 24 * 60 * 60 * 1000, 60_000, 7 * 24 * 60 * 60 * 1000)
 let FS_ROOT_REALS = null
 let fsWorkspaceRootsCache = { roots: [], reals: [], fetchedAt: 0 }
@@ -2669,7 +2953,7 @@ function cors(res, req = res.req) {
   }
   if (allowed) res.setHeader('access-control-allow-origin', origin || '*')
   res.setHeader('vary', 'Origin')
-  res.setHeader('access-control-allow-headers', 'authorization, content-type, x-dsh-remote-client, x-dsh-remote-client-id, x-dsh-remote-inbox-key, if-none-match, if-modified-since')
+  res.setHeader('access-control-allow-headers', 'authorization, content-type, x-dsh-remote-client, x-dsh-remote-client-id, x-dsh-remote-inbox-key, if-none-match, if-modified-since, upload-offset, upload-length')
   res.setHeader('access-control-expose-headers', 'etag, last-modified')
   res.setHeader('access-control-allow-methods', 'GET, POST, OPTIONS')
   res.setHeader('access-control-max-age', '600')
@@ -3104,15 +3388,19 @@ async function probeDshUpstream(timeoutMs = 2500) {
       signal: AbortSignal.timeout(Math.min(timeoutMs, UPSTREAM_REQUEST_TIMEOUT_MS)),
       cache: 'no-store',
     })
+    void probe.body?.cancel().catch(() => {})
     return {
       ok: probe.ok,
       reachable: true,
       status: probe.status,
       elapsedMs: Date.now() - startedAt,
       error: probe.ok ? '' : `DSH HTTP ${probe.status}`,
+      code: probe.ok ? '' : `DSH_HTTP_${probe.status}`,
     }
   } catch (err) {
-    return { ok: false, reachable: false, status: 0, elapsedMs: Date.now() - startedAt, error: String(err?.message || err || '连接失败').slice(0, 500) }
+    return { ok: false, reachable: false, status: 0, elapsedMs: Date.now() - startedAt,
+      code: err?.name === 'TimeoutError' ? 'DSH_PROBE_TIMEOUT' : 'DSH_UNREACHABLE',
+      error: String(err?.message || err || '连接失败').slice(0, 500) }
   }
 }
 
@@ -3336,8 +3624,11 @@ function dshEventChannelStatus() {
 }
 
 function reconnectDshEventCollectors() {
-  eventCollectors.mux?.reconnectNow()
-  eventCollectors.host?.reconnectNow()
+  if (upstreamApiFlavor === 'unknown') {
+    // The lifecycle operation already verified DSH HTTP. Start discovery now
+    // even if the background health snapshot has not refreshed yet.
+    void startCompatibleEventCollectors()
+  } else reconnectUpstreamCollectors()
 }
 
 async function runDshControlOperation(operation) {
@@ -3564,6 +3855,8 @@ const eventNextSeq = { mux: 1, host: 1 }
 const EVENT_STREAM_EPOCH = crypto.randomUUID()
 const WS_CLIENT_BUFFER_MAX = durationEnv('GATEWAY_WS_CLIENT_BUFFER_MAX', 2 * 1024 * 1024, 65536, 16 * 1024 * 1024)
 const collectorClients = { mux: new Set(), host: new Set() }
+const continuitySockets = new Map()
+const continuityKey = (auth, kind, id) => JSON.stringify([auth.type, auth.id, kind, id])
 const collectorReplay = { mux: new Map(), host: new Map() }
 const eventPollWaiters = { mux: new Set(), host: new Set() }
 const eventCollectorState = {
@@ -3577,12 +3870,17 @@ const eventCollectors = { mux: null, host: null }
 // contract stable here so older DSH releases and newer generated Remotes can
 // both serve the same zero-build clients.
 let upstreamApiFlavor = 'unknown'
+let upstreamApiAuthRejected = false
 let upstreamApiFlavorProbe = null
 let upstreamApiFlavorCheckedAt = 0
 let upstreamApiFlavorChangedAt = 0
 let compatibleCollectorFlavor = ''
 let compatibleCollectorRestartScheduled = false
 const UPSTREAM_API_FLAVOR_RECHECK_MS = durationEnv('DSH_REMOTE_UPSTREAM_API_RECHECK_MS', 15_000, 3_000, 10 * 60_000)
+// A cold DSH scans session projections before it answers session/list. A 2.5s budget
+// reported "unknown" on those launches, and unknown used to strand the collectors on
+// the legacy protocol until a client request triggered another probe.
+const UPSTREAM_FLAVOR_PROBE_MS = durationEnv('GATEWAY_FLAVOR_PROBE_MS', 8000, 1000, 30000)
 const COMPATIBILITY_LOG_MAX = durationEnv('DSH_REMOTE_COMPATIBILITY_LOG_MAX', 80, 10, 500)
 const compatibilityLog = []
 
@@ -3627,7 +3925,10 @@ function scheduleCompatibleCollectorRestart() {
   compatibleCollectorRestartScheduled = true
   setImmediate(() => {
     compatibleCollectorRestartScheduled = false
-    void startCompatibleEventCollectors()
+    const upstream = UPSTREAM
+    void startCompatibleEventCollectors().then(() => {
+      if (UPSTREAM === upstream) reconnectUpstreamCollectors()
+    })
   })
 }
 const modernState = {
@@ -3676,29 +3977,42 @@ async function callUpstreamRemote(endpoint, args, rpcId = crypto.randomUUID(), t
     signal: request.signal,
     redirect: request.redirect,
   })
-  const body = await response.json().catch(() => null)
+  const body = await response.json().catch(error => {
+    if (request.signal.aborted) throw error
+    return null
+  })
   return { status: response.status, body }
 }
 
 async function detectUpstreamApiFlavor(force = false) {
-  const fresh = Date.now() - upstreamApiFlavorCheckedAt < UPSTREAM_API_FLAVOR_RECHECK_MS
-  if (!force && upstreamApiFlavor !== 'unknown' && fresh) return upstreamApiFlavor
-  if (!force && upstreamApiFlavorProbe) return upstreamApiFlavorProbe
+  // RPCs use the confirmed protocol immediately while recovery probes run separately.
+  if (!force && upstreamApiFlavor !== 'unknown') return upstreamApiFlavor
+  if (upstreamApiFlavorProbe) return upstreamApiFlavorProbe
   const upstream = UPSTREAM
-  const task = (async () => {
+  // Declared before the probe: a synchronous throw inside the IIFE reaches the
+  // `finally` before `task` would be assigned, which used to surface as a TDZ
+  // error that hid the real failure.
+  let task
+  task = (async () => {
     try {
-      const signal = AbortSignal.timeout(Math.min(2500, UPSTREAM_REQUEST_TIMEOUT_MS))
+      const signal = AbortSignal.timeout(Math.min(UPSTREAM_FLAVOR_PROBE_MS, UPSTREAM_REQUEST_TIMEOUT_MS))
       const probe = await callUpstreamRemote('session/list', { _request: {} }, undefined, signal)
       let detected
+      let authRejected = probe.status === 401 || probe.status === 403
       if (isSessionListReply(probe.status, probe.body)) {
         detected = 'modern'
       } else if ([404, 405, 501].includes(probe.status) || (probe.status >= 200 && probe.status < 300)) {
         // A missing slash route or an HTML response alone does not establish legacy support.
+        // The legacy probe needs its own budget: reusing the modern signal meant a probe
+        // that consumed the timeout aborted the fallback immediately.
         const raw = JSON.stringify({ type: 'client-request', rpcId: crypto.randomUUID(), method: 'session.list', payload: {} })
-        const legacy = await forwardLegacyRpc(new URL('/api/session.list', upstream), raw, false, signal)
+        const legacySignal = AbortSignal.timeout(Math.min(UPSTREAM_FLAVOR_PROBE_MS, UPSTREAM_REQUEST_TIMEOUT_MS))
+        const legacy = await forwardLegacyRpc(new URL('/api/session.list', upstream), raw, false, legacySignal)
         if (isSessionListReply(legacy.status, parseRpcJson(legacy.raw))) detected = 'legacy'
+        authRejected = legacy.status === 401 || legacy.status === 403
       }
       if (UPSTREAM !== upstream) return upstreamApiFlavor
+      upstreamApiAuthRejected = authRejected
       const previous = upstreamApiFlavor
       if (detected) upstreamApiFlavor = detected
       if (detected === 'modern') {
@@ -3714,7 +4028,7 @@ async function detectUpstreamApiFlavor(force = false) {
       // 把 unknown 定格成 legacy 会让新版 DSH 被永久当旧服务器探测，
       // events 双流从此连不上（websocket error 循环）。保持 unknown，
       // 下一轮 recheck 再探；已有明确 flavor 的也不因瞬断回退。
-      recordCompatibility('protocol-probe-failed', { detail: error?.message || error })
+      if (UPSTREAM === upstream) recordCompatibility('protocol-probe-failed', { detail: error?.message || error })
     } finally {
       if (upstreamApiFlavorProbe === task) {
         upstreamApiFlavorCheckedAt = Date.now()
@@ -3847,9 +4161,10 @@ async function readModernSessionImage(payload, rpcId) {
   return legacyEnvelope(rpcId, modernError('The image could not be verified in this session.', 'session/attachment-not-in-history'))
 }
 
-async function refreshModernSessions() {
-  const response = await callUpstreamRemote('session/list', { _request: {} })
-  if (response.status === 200 && response.body?.result?.ok) updateModernSessions(response.body.result.value?.items)
+async function refreshModernSessions(signal) {
+  const upstream = UPSTREAM
+  const response = await callUpstreamRemote('session/list', { _request: {} }, undefined, signal)
+  if (UPSTREAM === upstream && response.status === 200 && response.body?.result?.ok) updateModernSessions(response.body.result.value?.items)
   return response
 }
 
@@ -4021,7 +4336,7 @@ function scheduledExecution(records, messageId, running) {
   return running && stepped ? 'running' : 'unverified'
 }
 
-async function translateModernRpc(method, payload, rpcId, strictReceipt = false) {
+async function translateModernRpc(method, payload, rpcId, strictReceipt = false, readSignal) {
   // 语音（可选的 speech-to-text 实验 bundle）有独立失败语义：宿主没启用时上游给
   // 404，必须回 speech/unavailable 信封，而不是让翻译层走 legacy 回退。
   if (method.startsWith('speech.')) return translateSpeechRpc(method, payload, rpcId)
@@ -4056,7 +4371,7 @@ async function translateModernRpc(method, payload, rpcId, strictReceipt = false)
     return legacyEnvelope(rpcId, { ok: true, value: modernState.workspaces })
   }
   if (method === 'session.list') {
-    const response = await refreshModernSessions()
+    const response = await refreshModernSessions(readSignal)
     if (modernResponseNeedsLegacyFallback(response)) return legacyFallback('generated RPC session/list unavailable')
     return response.body || legacyEnvelope(rpcId, modernError('DSH session/list returned no JSON response'))
   }
@@ -4064,7 +4379,7 @@ async function translateModernRpc(method, payload, rpcId, strictReceipt = false)
   if (method === 'session.history') {
     let summary = modernState.sessions.get(payload.sessionId)
     if (!summary) {
-      await refreshModernSessions()
+      await refreshModernSessions(readSignal)
       summary = modernState.sessions.get(payload.sessionId)
     }
     if (summary?.formatStatus === 'migration-required') return legacyEnvelope(rpcId, modernError('Open the source session in DSH to complete migration, then refresh.', 'session/migration-required', { sessionId: payload.sessionId }))
@@ -4074,7 +4389,7 @@ async function translateModernRpc(method, payload, rpcId, strictReceipt = false)
     if (isChild || summary?.projections?.kind === 'cached' || !modernState.followedSessions?.has(payload.sessionId)) {
       // Cached storage watermarks are not connected stream sequence numbers.
       // Child logs also need a fresh durable cursor and Host address validation.
-      const projection = await callUpstreamRemote('session/projections', { request: { sessionId: payload.sessionId } }, rpcId)
+      const projection = await callUpstreamRemote('session/projections', { request: { sessionId: payload.sessionId } }, rpcId, readSignal)
       if (!projection.body?.result?.ok) return migrationFailure(projection) ? migrationReply() : projection.body || legacyEnvelope(rpcId, modernError('DSH history cursor unavailable'))
       if (projection.body.result.value?.kind === 'migration-required') return legacyEnvelope(rpcId, modernError('Open the source session in DSH to complete migration, then refresh.', 'session/migration-required', { sessionId: payload.sessionId }))
       throughSeq = projection.body.result.value?.asOfSeq
@@ -4223,6 +4538,25 @@ async function translateModernRpc(method, payload, rpcId, strictReceipt = false)
     if (!payload?.sessionId) return legacyFallback('session id required for session references')
     endpoint = 'sessionReferenceResolver/candidates'
     args = { agentId: payload.sessionId, query: String(payload.query || '') }
+  } else if (method === 'cotTranslation.limits') {
+    // Optional bundle: a Host without it rejects the generated endpoint and
+    // the client simply keeps the original reasoning.
+    endpoint = 'cotTranslation/limits'
+    args = {}
+  } else if (method === 'cotTranslation.translate') {
+    const language = typeof payload?.targetLanguage === 'string' ? payload.targetLanguage : ''
+    if (typeof payload?.text !== 'string' || !payload.text || payload.text.length > 20000
+      || !/^(?:auto|[a-zA-Z]{2,8}(?:-[a-zA-Z0-9]{1,8})*)$/.test(language)) {
+      return legacyEnvelope(rpcId, modernError('Invalid translation request.', 'cotTranslation/invalid-request'))
+    }
+    endpoint = 'cotTranslation/translate'
+    args = { request: {
+      text: payload.text,
+      targetLanguage: language,
+      ...(typeof payload.sessionId === 'string' && payload.sessionId.length > 0 && payload.sessionId.length <= 256 ? { sessionId: payload.sessionId } : {}),
+      ...(['google', 'bing', 'deepseek-account', 'deepseek-official'].includes(payload.provider) ? { provider: payload.provider } : {}),
+      ...(typeof payload.sourceLanguage === 'string' && payload.sourceLanguage.length > 0 && payload.sourceLanguage.length <= 32 ? { sourceLanguage: payload.sourceLanguage } : {}),
+    } }
   } else if (method.startsWith('goal.')) {
     const verb = method.slice('goal.'.length)
     if (!['create', 'edit', 'pause', 'resume', 'complete', 'clear'].includes(verb)) return legacyFallback('no generated RPC adapter')
@@ -4281,7 +4615,10 @@ async function translateModernRpc(method, payload, rpcId, strictReceipt = false)
     return legacyFallback('no generated RPC adapter')
   }
 
-  let response = method === 'session.history' ? await readModernSessionPage(args.request, rpcId) : await callUpstreamRemote(endpoint, args, rpcId)
+  // Translation may wait on a provider call or Session activation; it gets its own
+  // deadline instead of the generic upstream RPC bound.
+  const operationSignal = method === 'cotTranslation.translate' ? AbortSignal.timeout(120000) : undefined
+  let response = method === 'session.history' ? await readModernSessionPage(args.request, rpcId, readSignal) : await callUpstreamRemote(endpoint, args, rpcId, operationSignal)
   let receiptStage = 'modern-request'
   if (method.startsWith('schedule.')) {
     if (response.status === 403 || modernResponseNeedsLegacyFallback(response)) return legacyEnvelope(rpcId, hostStateError(response, 'schedule/unsupported'))
@@ -4446,20 +4783,44 @@ function pushEvent(kind, full, raw = JSON.stringify(full)) {
   while (buf.length > 1 && (buf.length > EVENT_BUFFER_MAX || buf.retainedBytes > EVENT_BUFFER_MAX_BYTES)) buf.retainedBytes -= buf.shift().bytes
   rememberCollectorReplay(kind, full, raw)
   broadcastCollectorFrame(kind, raw)
+  fanOutEventStream(kind, record)
   flushEventPollWaiters(kind)
 }
 
-function eventPollPayload(kind, since, waitSupported = false, epoch = '') {
+function replayFrames(kind) {
+  return [...collectorReplay[kind].values()].map(raw => {
+    try { return JSON.parse(raw) } catch { return null }
+  }).filter(Boolean)
+}
+
+// Narrow replay for clients that persist a `since` cursor. `baseline` is only
+// sent on the first request or after a reset, so an incrementally polling
+// client would otherwise never see a request whose reminder was not delivered
+// (permission denied, notification cleared, service restart). Only the two
+// still-pending request kinds are exposed; resolved entries are already removed
+// by rememberCollectorReplay().
+function collectorPendingFrames(kind) {
+  return replayFrames(kind).filter(frame => {
+    const type = frame?.payload?.type
+    return type === 'approval/requested' || type === 'question/requested'
+  })
+}
+
+function eventPollPayload(kind, since, waitSupported = false, epoch = '', withPending = false) {
   const buf = eventBuffers[kind]
   const events = buf.filter(r => r.seq > since)
   const latestSeq = buf.length ? buf[buf.length - 1].seq : 0
   const truncated = buf.length > 0 && since < buf[0].seq - 1
   const reset = !!epoch && epoch !== EVENT_STREAM_EPOCH || latestSeq < since || truncated
-  const baseline = since === 0 || reset ? [...collectorReplay[kind].values()].map(raw => {
-    try { return JSON.parse(raw) } catch { return null }
-  }).filter(Boolean) : []
-  return { ok: true, kind, epoch: EVENT_STREAM_EPOCH, since, latestSeq, truncated, reset, waitSupported,
+  const baseline = since === 0 || reset ? replayFrames(kind) : []
+  const payload = { ok: true, kind, epoch: EVENT_STREAM_EPOCH, since, latestSeq, truncated, reset, waitSupported,
     baseline, events: reset ? buf.slice() : events }
+  // pending=1 is an additive snapshot: it is not part of the incremental
+  // events/latestSeq/reset contract and must not wake or short-circuit a long
+  // poll (otherwise a client that keeps receiving the same pending request
+  // would spin). Default responses keep exactly the old shape.
+  if (withPending) payload.pending = collectorPendingFrames(kind)
+  return payload
 }
 
 function sendEventPollResponse(waiter, payload) {
@@ -4474,7 +4835,7 @@ function sendEventPollResponse(waiter, payload) {
 function finishEventPollWaiter(waiter, send = true) {
   if (!eventPollWaiters[waiter.kind]?.delete(waiter)) return
   clearTimeout(waiter.timer)
-  if (send) sendEventPollResponse(waiter, eventPollPayload(waiter.kind, waiter.since, true, waiter.epoch))
+  if (send) sendEventPollResponse(waiter, eventPollPayload(waiter.kind, waiter.since, true, waiter.epoch, waiter.withPending))
 }
 
 function flushEventPollWaiters(kind) {
@@ -4482,6 +4843,117 @@ function flushEventPollWaiters(kind) {
     const payload = eventPollPayload(kind, waiter.since, true, waiter.epoch)
     if (payload.events.length || payload.reset) finishEventPollWaiter(waiter, true)
   }
+}
+
+// ---------- 事件流（SSE） ----------
+// A long-lived stream removes the per-round handshake of the long poll and gives
+// a native foreground service a transport that is independent of the WebView.
+// Frames reuse the poll payload contract so a client can switch transports and
+// keep the same `since` cursor.
+const eventStreamClients = { mux: new Set(), host: new Set() }
+const EVENT_STREAM_HEARTBEAT_MS = durationEnv('GATEWAY_EVENT_STREAM_HEARTBEAT_MS', 15000, 5000, 60000)
+const EVENT_STREAM_MAX_CLIENTS = durationEnv('GATEWAY_EVENT_STREAM_MAX_CLIENTS', 32, 1, 512)
+const EVENT_STREAM_BUFFER_MAX = 512 * 1024
+
+function sendEventStreamFrame(res, event, payload) {
+  if (res.destroyed || res.writableEnded) return false
+  // A phone that stops reading must not retain an unbounded host queue; it
+  // reconnects with its cursor and replays from the buffer instead.
+  if (res.writableLength > EVENT_STREAM_BUFFER_MAX) return false
+  try {
+    res.write('event: ' + event + '\ndata: ' + JSON.stringify(payload) + '\n\n')
+    return true
+  } catch { return false }
+}
+
+function dropEventStreamClient(client) {
+  const set = eventStreamClients[client.kind]
+  if (!set || !set.delete(client)) return
+  clearInterval(client.heartbeat)
+  try { client.res.end() } catch {}
+}
+
+function fanOutEventStream(kind, record) {
+  const set = eventStreamClients[kind]
+  if (!set?.size) return
+  const payload = { ok: true, kind, epoch: EVENT_STREAM_EPOCH, since: record.seq - 1,
+    latestSeq: record.seq, truncated: false, reset: false, waitSupported: true,
+    baseline: [], events: [record] }
+  for (const client of [...set]) {
+    if (!sendEventStreamFrame(client.res, 'batch', payload)) dropEventStreamClient(client)
+  }
+}
+
+function serveEventStream(req, res, url) {
+  if (req.method === 'OPTIONS') {
+    cors(res)
+    res.writeHead(204)
+    res.end()
+    return
+  }
+  if (req.method !== 'GET') {
+    res.writeHead(405, { allow: 'GET, OPTIONS' })
+    res.end()
+    return
+  }
+  if (!authorized(req, url)) {
+    authFailures++
+    touchDevice(req, { failedAuth: true })
+    cors(res)
+    res.writeHead(401, { 'content-type': 'application/json; charset=utf-8' })
+    res.end(JSON.stringify({ error: 'unauthorized' }))
+    return
+  }
+  const kind = url.searchParams.get('kind')
+  if (kind !== 'mux' && kind !== 'host') {
+    cors(res)
+    res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' })
+    res.end(JSON.stringify({ error: 'bad-kind', detail: 'kind 必须是 mux 或 host' }))
+    return
+  }
+  if (eventStreamClients[kind].size >= EVENT_STREAM_MAX_CLIENTS) {
+    cors(res)
+    res.writeHead(503, { 'content-type': 'application/json; charset=utf-8' })
+    res.end(JSON.stringify({ error: 'too-many-streams' }))
+    return
+  }
+  const sinceRaw = url.searchParams.get('since')
+  const since = sinceRaw === null ? 0 : Number(sinceRaw)
+  if (!Number.isSafeInteger(since) || since < 0) {
+    cors(res)
+    res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' })
+    res.end(JSON.stringify({ error: 'bad-since', detail: 'since 必须是非负整数' }))
+    return
+  }
+  const epoch = String(url.searchParams.get('epoch') || '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 96)
+  const withPending = url.searchParams.get('pending') === '1'
+  touchDevice(req)
+  cors(res)
+  res.writeHead(200, {
+    'content-type': 'text/event-stream; charset=utf-8',
+    'cache-control': 'no-store, no-transform',
+    connection: 'keep-alive',
+    'x-accel-buffering': 'no',
+  })
+  res.write(':connected\n\n')
+  // Replay under the same reset/baseline rules as the incremental poll so a
+  // client that switches transports keeps exactly one cursor.
+  sendEventStreamFrame(res, 'batch', eventPollPayload(kind, since, true, epoch, withPending))
+  const client = { kind, req, res, heartbeat: null }
+  eventStreamClients[kind].add(client)
+  client.heartbeat = setInterval(() => {
+    if (res.destroyed || res.writableEnded) { dropEventStreamClient(client); return }
+    try {
+      // Keeps proxies and the device "online" bookkeeping alive without events.
+      res.write(':hb\n\n')
+      touchDevice(req)
+    } catch { dropEventStreamClient(client) }
+  }, EVENT_STREAM_HEARTBEAT_MS)
+  client.heartbeat.unref?.()
+  const closed = () => dropEventStreamClient(client)
+  req.once('close', closed)
+  res.once('close', closed)
+  res.once('error', closed)
 }
 
 function serveWsTicket(req, res, url) {
@@ -4531,10 +5003,28 @@ function serveEventPoll(req, res, url) {
   }
   touchDevice(req)
   const kind = url.searchParams.get('kind')
+  if ((kind === 'mux' || kind === 'host') && url.searchParams.has('wsProbe')) {
+    const id = url.searchParams.get('stream'), nonce = url.searchParams.get('wsProbe')
+    const socket = /^[a-f0-9]{32}$/.test(id || '') && /^[a-f0-9]{32}$/.test(nonce || '')
+      ? continuitySockets.get(continuityKey(req.dshRemoteAuth, kind, id)) : null
+    const frame = socket && encodeWsText(JSON.stringify({ type: 'relay/ws-probe', nonce }))
+    const available = socket?.writable && !socket.destroyed && socket.writableLength + frame.length <= WS_CLIENT_BUFFER_MAX
+    if (available) socket.write(frame)
+    cors(res)
+    res.writeHead(available ? 204 : 404, { 'cache-control': 'no-store' })
+    res.end()
+    return
+  }
   if (kind !== 'mux' && kind !== 'host') {
     cors(res)
     res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' })
     res.end(JSON.stringify({ error: 'bad-kind', detail: 'kind 必须是 mux 或 host' }))
+    return
+  }
+  if (url.searchParams.get('check') === '1') {
+    cors(res)
+    res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+    res.end(JSON.stringify({ ok: true, kind, check: true }))
     return
   }
   const sinceRaw = url.searchParams.get('since')
@@ -4553,10 +5043,21 @@ function serveEventPoll(req, res, url) {
     res.end(JSON.stringify({ error: 'bad-wait', detail: 'wait 必须是非负数字' }))
     return
   }
+  const pendingRaw = url.searchParams.get('pending')
+  if (pendingRaw !== null && pendingRaw !== '0' && pendingRaw !== '1') {
+    cors(res)
+    res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' })
+    res.end(JSON.stringify({ error: 'bad-pending', detail: 'pending 只能是 0 或 1' }))
+    return
+  }
+  const withPending = pendingRaw === '1'
   const wait = Math.min(Math.floor(requestedWait), EVENT_POLL_WAIT_MAX)
   const waitSupported = wait > 0 && EVENT_POLL_WAIT_MAX > 0
   const epoch = String(url.searchParams.get('epoch') || '').slice(0, 80)
-  const payload = eventPollPayload(kind, since, waitSupported, epoch)
+  const payload = eventPollPayload(kind, since, waitSupported, epoch, withPending)
+  // Pending replay is not a wake-up condition: answering an empty long poll
+  // immediately with the same still-pending snapshot would make the client
+  // re-request in a tight loop. It is attached when the poll would return anyway.
   if (payload.events.length || payload.reset || payload.baseline.length || wait <= 0 || EVENT_POLL_WAIT_MAX <= 0) {
     cors(res)
     sendHttpBody(res, 200, {
@@ -4565,7 +5066,7 @@ function serveEventPoll(req, res, url) {
     }, JSON.stringify(payload), true)
     return
   }
-  const waiter = { req, res, kind, since, epoch, timer: null }
+  const waiter = { req, res, kind, since, epoch, withPending, timer: null }
   eventPollWaiters[kind].add(waiter)
   waiter.timer = setTimeout(() => finishEventPollWaiter(waiter, true), wait)
   waiter.timer.unref?.()
@@ -4618,11 +5119,11 @@ function startEventCollector(kind) {
       if (finished) return
       finished = true
       clearConnectTimer()
+      if (stopped) return
       state.connected = false
       state.lastCloseCode = Number(closeCode) || 0
       state.lastCloseReason = String(closeReason || '')
       if (ws === current) ws = null
-      if (stopped) return
       state.reconnects++
       schedule()
     }
@@ -4656,7 +5157,7 @@ function startEventCollector(kind) {
       finishAndRetry(ev?.code, ev?.reason)
     }
     current.onerror = (err) => {
-      if (finished) return
+      if (finished || stopped) return
       state.lastError = String(err?.error?.message || err?.message || 'websocket error')
       finishAndRetry()
       try { current.close() } catch {}
@@ -5013,6 +5514,7 @@ function startModernEventCollector() {
   let retryTimer = null
   let connectTimer = null
   let attempt = 0
+  let finishConnection = null
   const sessionStreams = new Map()
   const syncSessions = () => syncModernSessionStreams(ws, sessionStreams)
   const interestTimer = setInterval(syncSessions, 15000)
@@ -5054,6 +5556,7 @@ function startModernEventCollector() {
       if (finished) return
       finished = true
       if (ws !== current) return
+      finishConnection = null
       clearTimeout(connectTimer)
       for (const sessionId of sessionStreams.keys()) forgetModernSessionStream(sessionId)
       sessionStreams.clear()
@@ -5071,6 +5574,7 @@ function startModernEventCollector() {
       if (ws === current) ws = null
       if (!stopped) schedule()
     }
+    finishConnection = finish
     connectTimer = setTimeout(() => {
       finish(0, '', 'websocket connect timeout')
       try { current.close() } catch {}
@@ -5091,6 +5595,15 @@ function startModernEventCollector() {
       try {
         const data = typeof ev.data === 'string' ? ev.data : Buffer.isBuffer(ev.data) ? ev.data.toString() : String(ev.data)
         const frame = JSON.parse(data)
+        if (frame.streamId === 'events' && (frame.type === 'end' || frame.type === 'error')) {
+          // The event client and its pending requests belong to the logical
+          // stream. Its lifetime can end before the WebSocket closes.
+          const message = frame.type === 'end' ? 'modern event stream ended' : frame.error?.message || 'modern stream error'
+          finish(0, '', message)
+          try { current.close() } catch {}
+          if (frame.type === 'error') legacyPush('mux', { type: 'stream/error', error: frame.error || { message } })
+          return
+        }
         const observed = [...sessionStreams].find(([, streams]) => streams.session === frame.streamId || streams.jobs === frame.streamId)
         if ((frame.streamId?.startsWith('session:') || frame.streamId?.startsWith('jobs:')) && !observed) return
         if (frame.type === 'error') {
@@ -5136,21 +5649,38 @@ function startModernEventCollector() {
       clearTimeout(retryTimer)
       clearTimeout(connectTimer)
       clearInterval(interestTimer)
-      for (const sessionId of sessionStreams.keys()) forgetModernSessionStream(sessionId)
-      sessionStreams.clear()
-      try { ws?.close() } catch {}
+      const socket = ws
+      finishConnection?.()
+      try { socket?.close() } catch {}
     },
   }
 }
 
-async function startCompatibleEventCollectors() {
-  const flavor = await detectUpstreamApiFlavor()
-  if (compatibleCollectorFlavor === flavor && eventCollectors.mux) return
-  for (const collector of new Set(Object.values(eventCollectors).filter(Boolean))) {
-    try { collector.close?.() } catch {}
+function reconnectUpstreamCollectors() {
+  for (const collector of new Set(Object.values(eventCollectors))) collector?.reconnectNow()
+}
+
+function stopCompatibleEventCollectors() {
+  for (const collector of new Set(Object.values(eventCollectors))) collector?.close()
+  eventCollectors.mux = eventCollectors.host = null
+  compatibleCollectorFlavor = ''
+  for (const state of Object.values(eventCollectorState)) {
+    state.connected = false
+    state.attempt = 0
+    state.lastError = ''
   }
-  eventCollectors.mux = null
-  eventCollectors.host = null
+}
+
+async function startCompatibleEventCollectors() {
+  const upstream = UPSTREAM
+  const flavor = await detectUpstreamApiFlavor()
+  if (UPSTREAM !== upstream) return
+  if (flavor === 'unknown' && upstreamApiAuthRejected) {
+    stopCompatibleEventCollectors()
+    return
+  }
+  if (compatibleCollectorFlavor === flavor && eventCollectors.mux) return
+  stopCompatibleEventCollectors()
   compatibleCollectorFlavor = flavor
   recordCompatibility('collector-mode', { detail: flavor })
   if (flavor === 'modern') {
@@ -5762,6 +6292,34 @@ function serveFeedback(req, res, url) {
 }
 
 // ---------- 静态文件 ----------
+const staticAssetCache = new Map()
+const staticAssetCacheBudget = 8 * 1024 * 1024
+let staticAssetCacheBytes = 0
+async function readStaticAsset(file, stat, cacheable) {
+  // Include ctime and file identity so same-size replacements with a restored mtime are reread.
+  const key = stat.dev + ':' + stat.ino + ':' + stat.size + ':' + stat.mtimeMs + ':' + stat.ctimeMs
+  const cached = staticAssetCache.get(file)
+  if (cacheable && cached?.key === key) {
+    staticAssetCache.delete(file)
+    staticAssetCache.set(file, cached)
+    return cached
+  }
+  const bytes = await fs.promises.readFile(file)
+  const asset = { key, bytes, digest: crypto.createHash('sha256').update(bytes).digest('hex') }
+  if (cacheable && bytes.length > 0 && bytes.length <= staticAssetCacheBudget / 4) {
+    const previous = staticAssetCache.get(file)
+    if (previous) staticAssetCacheBytes -= previous.bytes.length
+    staticAssetCache.delete(file)
+    staticAssetCache.set(file, asset)
+    staticAssetCacheBytes += bytes.length
+    while (staticAssetCacheBytes > staticAssetCacheBudget || staticAssetCache.size > 128) {
+      const oldest = staticAssetCache.keys().next().value
+      staticAssetCacheBytes -= staticAssetCache.get(oldest).bytes.length
+      staticAssetCache.delete(oldest)
+    }
+  }
+  return asset
+}
 function serveStatic(req, res, url) {
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     res.writeHead(405, { 'content-type': 'text/plain; charset=utf-8' })
@@ -5825,13 +6383,17 @@ function serveStatic(req, res, url) {
     const text = compressibleType(type)
     const zipped = HTTP_COMPRESSION && text && st.size >= 1024 && req.method !== 'HEAD' && !req.headers.range && acceptsGzip(req)
     const versioned = ['.html','.js','.css'].includes(ext) || pathname === '/build.json'
-    let body
+    let asset
     if(versioned) {
-      try { body = await fs.promises.readFile(filePath) }
+      // Mutable pages and unversioned resource requests keep full content revalidation.
+      const version = url.searchParams.get('dsr-build')
+      const cacheable = (ext === '.js' || ext === '.css') && /^[a-f0-9]{64}$/.test(version || '')
+      try { asset = await readStaticAsset(filePath, st, cacheable) }
       catch { if(!res.destroyed){res.writeHead(503,{'cache-control':'no-store'});res.end()}return }
       if(res.destroyed||res.writableEnded)return
     }
-    const digest = body ? crypto.createHash('sha256').update(body).digest('hex') : st.size+'-'+st.mtimeMs
+    const body = asset?.bytes
+    const digest = asset?.digest ?? st.size+'-'+st.mtimeMs
     const etag = `W/"${digest}-${zipped ? 'gzip' : 'identity'}"`
     cors(res)
     const ims = req.headers['if-modified-since']
@@ -6162,6 +6724,70 @@ async function serveAdminApi(req, res, url) {
   res.end(JSON.stringify({ error: 'not-found' }))
 }
 
+let relayActivationRequest = null
+
+function currentRelayActivation() {
+  if (relayActivationRequest?.expiresAt <= Date.now() && relayActivationRequest.phase !== 'binding') relayActivationRequest = null
+  return relayActivationRequest
+}
+
+function relayActivationView(req, canManage, request = currentRelayActivation()) {
+  if (!request || !(canManage && localRelayManagement(req)) && request.owner !== relayActivationOwner(req)) return {}
+  const { id, phase, expiresAt, error } = request
+  return { activationRequest: { id, phase, expiresAt, ...(error ? { error } : {}) } }
+}
+
+function relayActivationOwner(req) {
+  return JSON.stringify([req.dshRemoteAuth.type, req.dshRemoteAuth.id, String(req.headers['x-dsh-remote-client-id'] || '').slice(0, 96)])
+}
+
+async function activateRelayFile(code, id) {
+  const before = relayHost.status().activationId
+  const status = await relayHost.change('activate-file', code, id)
+  if (status.activationId !== before) legacyPush('host', { type: 'host/relay-activation', activationId: status.activationId })
+  return status
+}
+
+async function changeRelayActivation(req, canManage, value) {
+  const fail = (code, status) => { throw Object.assign(new Error(code), { code, status }) }
+  if (!localRelayPairing(req)) fail('LOCAL_PAIRING_REQUIRED', 403)
+  if (value.action === 'activate-file') {
+    const file = value.activation
+    if (Object.keys(value).some(key => !['action', 'activation'].includes(key)) || !file ||
+        Object.keys(file).some(key => !['type', 'version', 'code', 'expiresAt'].includes(key)) ||
+        file.type !== 'dsh-remote-relay-activation' || file.version !== 1 || !Number.isSafeInteger(file.expiresAt) ||
+        typeof file.code !== 'string' || !/^dsra_[a-f0-9]{16}\.[A-Za-z0-9_-]{43}$/.test(file.code)) fail('INVALID_ACTIVATION_FILE', 400)
+    if (file.expiresAt <= Date.now()) fail('ACTIVATION_FILE_EXPIRED', 409)
+    const pending = currentRelayActivation()
+    if (pending?.phase === 'binding' || pending?.phase === 'pending' && (canManage || pending.code !== file.code || pending.owner !== relayActivationOwner(req))) {
+      fail('RELAY_ACTIVATION_PENDING', 409)
+    }
+    if (canManage) return activateRelayFile(file.code, crypto.randomBytes(16).toString('hex'))
+    if (!pending || pending.phase !== 'pending') relayActivationRequest = {
+      id: crypto.randomBytes(16).toString('hex'), phase: 'pending', owner: relayActivationOwner(req), code: file.code,
+      expiresAt: Math.min(file.expiresAt, Date.now() + 5 * 60 * 1000),
+    }
+    return { ...relayHost.status(), ...relayActivationView(req, canManage) }
+  }
+  if (!canManage || !localRelayManagement(req)) fail('RELAY_ADMIN_REQUIRED', 403)
+  if (Object.keys(value).some(key => !['action', 'requestId'].includes(key))) fail('INVALID_RELAY_ACTION', 400)
+  const pending = currentRelayActivation()
+  if (pending?.phase !== 'pending' || pending.id !== value.requestId) fail('RELAY_ACTIVATION_NOT_PENDING', 409)
+  const code = pending.code
+  delete pending.code
+  pending.phase = value.action === 'approve-activation' ? 'binding' : 'rejected'
+  if (pending.phase === 'binding') {
+    try {
+      await activateRelayFile(code, pending.id)
+      pending.phase = 'bound'
+    } catch (error) {
+      pending.phase = 'failed'
+      pending.error = error.code || 'RELAY_OPERATION_FAILED'
+    }
+  }
+  return { ...relayHost.status(), ...relayActivationView(req, canManage) }
+}
+
 async function serveRelaySettings(req, res, url) {
   cors(res)
   const reply = (status, value) => { res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }); res.end(JSON.stringify(value)) }
@@ -6172,19 +6798,24 @@ async function serveRelaySettings(req, res, url) {
   if (req.method === 'GET') {
     const canManageDevices = canManage && localRelayManagement(req)
     const pairingActivity = canManageDevices ? relayHost.pairingActivity() : undefined
-    return reply(200, { ...relayHost.status(), canManage, canManageDevices, canPairLocally: localRelayPairing(req), pairingActivity })
+    return reply(200, { ...relayHost.status(), canManage, canManageDevices, canPairLocally: localRelayPairing(req), pairingActivity, ...relayActivationView(req, canManage) })
   }
-  if (!canManage) return reply(403, { error: 'RELAY_ADMIN_REQUIRED' })
   try {
     const chunks = []; let size = 0
     for await (const chunk of req) { size += chunk.length; if (size > 4096) return reply(413, { error: 'BODY_TOO_LARGE' }); chunks.push(chunk) }
     let value
     try { value = JSON.parse(Buffer.concat(chunks).toString('utf8')) } catch { return reply(400, { error: 'INVALID_JSON' }) }
-    if (!value || Object.keys(value).some(key => !['action', 'key'].includes(key))) return reply(400, { error: 'INVALID_RELAY_ACTION' })
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return reply(400, { error: 'INVALID_RELAY_ACTION' })
+    if (['activate-file', 'approve-activation', 'reject-activation'].includes(value.action)) {
+      const result = await changeRelayActivation(req, canManage, value)
+      return reply(200, { ...result, canManage, canManageDevices: canManage && localRelayManagement(req), canPairLocally: true })
+    }
+    if (!canManage) return reply(403, { error: 'RELAY_ADMIN_REQUIRED' })
+    if (Object.keys(value).some(key => !['action', 'key'].includes(key))) return reply(400, { error: 'INVALID_RELAY_ACTION' })
     const result = await relayHost.change(value.action, value.key)
     return reply(200, { ...result, canManage: true })
   } catch (error) {
-    const known = new Set(['INVALID_AUTHORIZATION', 'HOST_ALREADY_BOUND', 'REGISTRY_BUSY', 'TRY_LATER', 'ENROLLMENT_CONNECTION_FAILED', 'ENROLLMENT_REJECTED', 'RELAY_OPERATION_BUSY', 'HOST_NOT_CONFIGURED', 'INVALID_RELAY_ACTION', 'RELAY_SERVER_MISMATCH', 'INVALID_SERVER_RESPONSE', 'HOST_ALREADY_CONFIGURED', 'LEGACY_RELAY_UNAVAILABLE'])
+    const known = new Set(['INVALID_AUTHORIZATION', 'HOST_ALREADY_BOUND', 'REGISTRY_BUSY', 'TRY_LATER', 'ENROLLMENT_CONNECTION_FAILED', 'ENROLLMENT_REJECTED', 'RELAY_OPERATION_BUSY', 'HOST_NOT_CONFIGURED', 'INVALID_RELAY_ACTION', 'RELAY_SERVER_MISMATCH', 'INVALID_SERVER_RESPONSE', 'HOST_ALREADY_CONFIGURED', 'LEGACY_RELAY_UNAVAILABLE', 'LOCAL_PAIRING_REQUIRED', 'INVALID_ACTIVATION_FILE', 'ACTIVATION_FILE_EXPIRED', 'RELAY_ACTIVATION_PENDING', 'RELAY_ACTIVATION_NOT_PENDING', 'RELAY_ADMIN_REQUIRED'])
     return reply(error.status || 503, { error: known.has(error.code) ? error.code : 'RELAY_OPERATION_FAILED' })
   }
 }
@@ -6980,7 +7611,7 @@ async function fsMkdir(req, res, url) {
   fsJson(res, 201, { ok: true, name, path: path.join(resolved.abs, name) })
 }
 
-function fsUploadResumable(req, res, url, dirLex, dirReal) {
+function fsUploadResumable(req, res, url, dirLex, dirReal, maxUpload = FS_MAX_UPLOAD) {
   rememberUploadDir(dirReal)
   cleanupExpiredUploadParts(dirReal)
   const name = url.searchParams.get('name') || ''
@@ -7004,6 +7635,7 @@ function fsUploadResumable(req, res, url, dirLex, dirReal) {
   if (uploadLength !== null && (!Number.isSafeInteger(uploadLength) || uploadLength < 0)) {
     return fsJson(res, 400, { error: 'bad-length', detail: 'size/Upload-Length 必须是非负整数' })
   }
+  if (uploadLength !== null && uploadLength > maxUpload) return fsJson(res, 413, { error: 'too-large', limit: maxUpload })
   const finish = url.searchParams.get('finish') === '1' || url.searchParams.get('complete') === '1'
   const overwrite = url.searchParams.get('overwrite') === '1' || url.searchParams.get('overwrite') === 'true'
   const sha256Expected = (url.searchParams.get('sha256') || '').trim().toLowerCase()
@@ -7090,8 +7722,8 @@ function fsUploadResumable(req, res, url, dirLex, dirReal) {
   req.on('data', (chunk) => {
     if (finished) return
     bytes += chunk.length
-    if (offset + bytes > FS_MAX_UPLOAD) {
-      abort(413, 'too-large', { limit: FS_MAX_UPLOAD })
+    if (offset + bytes > maxUpload) {
+      abort(413, 'too-large', { limit: maxUpload })
       return
     }
     stream.write(chunk)
@@ -7188,6 +7820,100 @@ async function fsUploadControl(req, res, url) {
     fsJson(res, 200, { ok: true, cancelled: true, removed, session })
 }
 
+const CHAT_FILE_LIMIT = 30_000_000
+const CHAT_FILE_CHUNK = 4 * 1024 * 1024
+const CHAT_UPLOAD_DIR = path.join(os.homedir(), '.dsh-remote', 'chat-uploads', String(PORT))
+const DSH_CHAT_UPLOAD_PATH = '/api/session/uploadFileBinary'
+const chatUploads = new Map()
+rememberUploadDir(CHAT_UPLOAD_DIR)
+
+function removeChatUpload(key, job) {
+  clearTimeout(job.timer)
+  chatUploads.delete(key)
+  try { fs.unlinkSync(job.part) } catch {}
+}
+
+async function finishChatUpload(res, job) {
+  const upstream = new URL(DSH_CHAT_UPLOAD_PATH, UPSTREAM)
+  upstream.searchParams.set('sessionId', job.sessionId)
+  upstream.searchParams.set('name', job.fileName)
+  const body = fs.createReadStream(job.part)
+  const closed = finished(body).catch(() => {})
+  const abort = new AbortController()
+  const cancel = () => abort.abort()
+  res.once('close', cancel)
+  try {
+    const reply = await fetch(upstream, {
+      method: 'POST', redirect: 'error', body, duplex: 'half',
+      headers: dshUpstreamHeaders({ 'content-type': 'application/octet-stream', 'content-length': String(job.size) }),
+      signal: AbortSignal.any([abort.signal, AbortSignal.timeout(90_000)]),
+    })
+    const raw = await readResponseText(reply, 16384)
+    const result = parseRpcJson(raw)
+    return { status: reply.status === 200 && !result ? 502 : reply.status, result: result || { error: 'chat-file-host-unsupported' } }
+  } finally {
+    res.off('close', cancel)
+    body.destroy()
+    await closed
+  }
+}
+
+async function proxyChatUpload(req, res, url) {
+  const query = url.searchParams
+  const sessionId = query.get('chatSessionId')
+  const fileName = query.get('fileName')
+  const uploadId = query.get('uploadId')
+  const size = Number(query.get('size'))
+  const offset = Number(query.get('offset'))
+  if (!sessionId || sessionId.length > 200 || /[\x00-\x1f]/.test(sessionId)
+      || !fsValidName(fileName) || /[\x00-\x1f]/.test(fileName) || !/^[a-f0-9]{32}$/.test(uploadId || '')
+      || query.size !== 5 || new Set(query.keys()).size !== 5 || !/^\d+$/.test(query.get('size') || '')
+      || !/^\d+$/.test(query.get('offset') || '') || !Number.isSafeInteger(size) || !Number.isSafeInteger(offset)) {
+    return fsJson(res, 400, { error: 'invalid-chat-file' })
+  }
+  if (size >= CHAT_FILE_LIMIT) return fsJson(res, 413, { error: 'chat-file-too-large', limit: CHAT_FILE_LIMIT })
+  const relayLimit = relayHost.uploadLimit(req)
+  if (relayLimit !== null && size > relayLimit) return fsJson(res, 413, { error: 'BASIC_CHAT_UPLOAD_TOO_LARGE', limit: relayLimit })
+  if (req.headers['content-type'] !== 'application/octet-stream') {
+    return fsJson(res, 415, { error: 'invalid-chat-file-type' })
+  }
+  const length = Number(req.headers['content-length'])
+  if (!Number.isSafeInteger(length) || length < 0) return fsJson(res, 411, { error: 'content-length-required' })
+  if (length > CHAT_FILE_CHUNK || offset + length > size || (!length && size)) {
+    return fsJson(res, 413, { error: 'invalid-chat-file-chunk', limit: CHAT_FILE_CHUNK })
+  }
+  const { type, id } = req.dshRemoteAuth
+  const key = JSON.stringify([type, id, uploadId])
+  let job = chatUploads.get(key)
+  try {
+    if (!job && !offset) {
+      if (chatUploads.size >= 32) return fsJson(res, 429, { error: 'chat-upload-busy' })
+      fs.mkdirSync(CHAT_UPLOAD_DIR, { recursive: true, mode: 0o700 })
+      job = { sessionId, fileName, size, offset: 0, part: fsPartPath(CHAT_UPLOAD_DIR, 'chat-file', crypto.randomUUID()) }
+      chatUploads.set(key, job)
+    }
+    if (!job || job.busy || job.offset !== offset || job.size !== size || job.sessionId !== sessionId || job.fileName !== fileName) {
+      return fsJson(res, 409, { error: 'chat-upload-conflict' })
+    }
+    clearTimeout(job.timer)
+    job.busy = true
+    await pipelineAsync(req, fs.createWriteStream(job.part, { flags: offset ? 'a' : 'wx', mode: 0o600 }))
+    job.offset += length
+    if (job.offset < size) {
+      job.busy = false
+      job.timer = setTimeout(() => removeChatUpload(key, job), 10 * 60_000)
+      job.timer.unref?.()
+      return fsJson(res, 200, { ok: true, offset: job.offset })
+    }
+    const { status, result } = await finishChatUpload(res, job)
+    removeChatUpload(key, job)
+    if (!res.destroyed) fsJson(res, status, result)
+  } catch {
+    if (job) removeChatUpload(key, job)
+    if (!res.headersSent && !res.destroyed) fsJson(res, 502, { error: 'chat-file-upload-failed' })
+  }
+}
+
 async function serveFs(req, res, url) {
   const sub = url.pathname.slice('/fs'.length)
 
@@ -7213,6 +7939,16 @@ async function serveFs(req, res, url) {
       return
     }
     if (!fsAuthorized(req, url, res)) return
+    // Keep conversation uploads on the file route already gated by both relay transports.
+    if (url.searchParams.has('chatSessionId')) return proxyChatUpload(req, res, url)
+    const relayLimit = relayHost.uploadLimit(req)
+    if (relayLimit !== null) {
+      const size = url.searchParams.get('size'), offset = url.searchParams.get('offset')
+      if (!url.searchParams.get('session') || !/^\d+$/.test(size || '') || !/^\d+$/.test(offset || '') || Number(offset) > Number(size)) {
+        return fsJson(res, 400, { error: 'invalid-file-upload' })
+      }
+      if (Number(size) > relayLimit) return fsJson(res, 413, { error: 'BASIC_UPLOAD_TOO_LARGE', limit: relayLimit })
+    }
     touchDevice(req)
     const resolved = await fsResolve(url.searchParams.get('path') ?? '')
     if (resolved.error) return fsJson(res, resolved.error === 'forbidden' ? 403 : 404, { error: resolved.error })
@@ -7230,7 +7966,7 @@ async function serveFs(req, res, url) {
     }
     // 带 session/offset 进入分块续传模式; 不带则保持 raw/multipart 一次性上传
     if (url.searchParams.has('session') || url.searchParams.has('offset')) {
-      return fsUploadResumable(req, res, url, resolved.abs, checked.abs)
+      return fsUploadResumable(req, res, url, resolved.abs, checked.abs, filePageUploadLimit(req))
     }
     const contentType = String(req.headers['content-type'] || '')
     if (contentType.startsWith('multipart/form-data')) {
@@ -7468,6 +8204,8 @@ const ADAPTIVE_RPC_METHODS = new Set([
   'credentials.describe', 'credentials.set', 'credentials.unset', 'llm.providers', 'llm.discoverModels',
   // 语音输入：可选实验 bundle，缺失时由 translateSpeechRpc 回 speech/unavailable 信封。
   'speech.catalog', 'speech.transcribe', 'speech.prepare', 'speech.cancelPreparation', 'speech.configure',
+  // Reasoning machine translation from the optional cot-translation bundle.
+  'cotTranslation.limits', 'cotTranslation.translate',
 ])
 
 const API_REQUEST_MAX_BYTES = 4 * 1024 * 1024
@@ -7686,6 +8424,10 @@ async function executeOperation(key, job, payload) {
     stage = 'response-validation'
     if (typeof body?.result?.ok !== 'boolean' || Buffer.byteLength(JSON.stringify(body)) > 256 * 1024) throw Object.assign(new Error('upstream-uncertain'), { receiptCategory: 'invalid-response', httpStatus: responseStatus })
     job.result = operationResult(body, job.method)
+    if (job.method === 'session.prompt' && job.result.result.value?.accepted === true
+      && Array.isArray(payload.content) && payload.content.some(block => block?.type === 'file')) {
+      job.result.result.value.requestId = job.id
+    }
     job.phase = body.result.ok === true ? 'complete' : 'rejected'
   } catch (error) {
     job.phase = 'unknown'
@@ -7842,6 +8584,7 @@ async function proxyModernApi(req, res, url) {
   if (await detectUpstreamApiFlavor() !== 'modern') return false
   const maxBytes = apiRequestMaxBytes(url)
   let raw = ''
+  let cancelRead
   try {
     raw = await readApiRequest(req, maxBytes)
     const body = JSON.parse(raw || '{}')
@@ -7884,10 +8627,19 @@ async function proxyModernApi(req, res, url) {
       sendHttpBody(res, 403, { 'content-type': 'application/json; charset=utf-8' }, JSON.stringify({ error: 'host-state/access-denied' }))
       return true
     }
-    const translated = await translateModernRpc(body.method, body.payload || {}, body.rpcId)
+    let readSignal
+    if (body.method === 'session.list' || body.method === 'session.history') {
+      const controller = new AbortController()
+      cancelRead = () => controller.abort()
+      res.once('close', cancelRead)
+      if (res.destroyed) cancelRead()
+      readSignal = AbortSignal.any([controller.signal, upstreamReadScope.signal, AbortSignal.timeout(UPSTREAM_REQUEST_TIMEOUT_MS)])
+    }
+    const translated = await translateModernRpc(body.method, body.payload || {}, body.rpcId, false, readSignal)
+    if (res.destroyed) return true
     if (translated?.__dshRemoteLegacyFallback) {
       recordCompatibility('modern-legacy-fallback', { method: body.method, detail: translated.reason })
-      const legacy = await forwardLegacyRpc(url, raw)
+      const legacy = await forwardLegacyRpc(url, raw, true, readSignal)
       sendBufferedUpstreamResponse(res, legacy)
       return true
     }
@@ -7895,12 +8647,16 @@ async function proxyModernApi(req, res, url) {
     sendHttpBody(res, 200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }, JSON.stringify(translated), compressibleRpc(req))
     return true
   } catch (error) {
+    if (res.destroyed) return true
+    const timeout = error?.name === 'TimeoutError'
     if (!res.headersSent) {
       cors(res)
-      res.writeHead(error.status === 413 ? 413 : 502, { 'content-type': 'application/json; charset=utf-8' })
+      res.writeHead(error.status === 413 ? 413 : timeout ? 504 : 502, { 'content-type': 'application/json; charset=utf-8' })
     }
-    if (!res.writableEnded) res.end(JSON.stringify(error.status === 413 ? { error: 'body-too-large', max: Number(error.max) || maxBytes } : { error: 'upstream-incompatible', detail: String(error?.message || error) }))
+    if (!res.writableEnded) res.end(JSON.stringify(error.status === 413 ? { error: 'body-too-large', max: Number(error.max) || maxBytes } : { error: timeout ? 'upstream-timeout' : 'upstream-incompatible', detail: String(error?.message || error) }))
     return true
+  } finally {
+    if (cancelRead) res.off('close', cancelRead)
   }
 }
 
@@ -8059,7 +8815,8 @@ function proxyApi(req, res, url) {
   }
   let rpcRoute
   try { rpcRoute = decodeURIComponent(url.pathname).replace(/\/{2,}/g, '/').replace(/\/+$/, '') } catch { rpcRoute = '' }
-  if (rpcRoute === '/api/session/attachment' || (rpcRoute === '/api/session.attachment' && (url.pathname !== '/api/session.attachment' || req.method !== 'POST')) || rpcRoute === '/api/session.continue') {
+  const hostFileUpload = /^\/api\/(?:session[./]uploadFile(?:Binary)?|fileUploads[./]upload)$/i.test(rpcRoute)
+  if (hostFileUpload || rpcRoute === '/api/session/attachment' || (rpcRoute === '/api/session.attachment' && (url.pathname !== '/api/session.attachment' || req.method !== 'POST')) || rpcRoute === '/api/session.continue') {
     cors(res)
     return sendHttpBody(res, 404, { 'content-type': 'application/json' }, JSON.stringify({ error: 'unsupported-endpoint' }))
   }
@@ -8311,11 +9068,23 @@ const DSH_PROBE_TIMEOUT_MS = durationEnv('DSH_PROBE_TIMEOUT_MS', 5000, 500, 6000
 function refreshHealthProbe(force = false) {
   if (healthProbeTask) return healthProbeTask
   if (!force && healthProbeState.checkedAt && Date.now() - healthProbeState.checkedAt < 5000) return Promise.resolve(healthProbeState)
-  healthProbeTask = probeDshUpstream(DSH_PROBE_TIMEOUT_MS).then(value => {
+  const upstream = UPSTREAM
+  const task = probeDshUpstream(DSH_PROBE_TIMEOUT_MS).then(value => {
+    if (UPSTREAM !== upstream || healthProbeTask !== task) return healthProbeState
+    const recovered = value.reachable && (!healthProbeState.reachable || (value.ok && !healthProbeState.ok))
     healthProbeState = { ...value, checkedAt: Date.now() }
+    if (value.ok && value.reachable) upstreamEverReachable = true
+    if (recovered) {
+      if (upstreamApiFlavor === 'unknown') scheduleCompatibleCollectorRestart()
+      else reconnectUpstreamCollectors()
+    }
+    // A dead configured origin usually means DSH restarted on a new port. Look for
+    // the origin the plugin recorded instead of waiting for a client request.
+    if (!value.reachable) void discoverUpstream('probe-failed')
     return healthProbeState
-  }).finally(() => { healthProbeTask = null })
-  return healthProbeTask
+  }).finally(() => { if (healthProbeTask === task) healthProbeTask = null })
+  healthProbeTask = task
+  return task
 }
 let controlDescriptionState = null
 let controlDescriptionTask = null
@@ -8361,7 +9130,7 @@ async function serveHealth(req, res, url) {
   if (fresh) await probeTask
   // A small cold-start budget preserves useful readiness on fast local upstreams.
   if (!live && !healthProbeState.checkedAt) await Promise.race([probeTask, delay(100)])
-  const { ok: upstreamOk, reachable: upstreamReachable, status: upstreamStatus, error: upstreamError } = healthProbeState
+  const { ok: upstreamOk, reachable: upstreamReachable, status: upstreamStatus, error: upstreamError, code: upstreamCode, elapsedMs: upstreamLatencyMs } = healthProbeState
   const eventsOk = eventHealth.mux.connected && eventHealth.host.connected
   const readiness = { ok: upstreamOk && eventsOk, upstreamOk, eventsOk }
   const status = readiness.ok ? 'ready' : upstreamReachable ? 'degraded' : 'offline'
@@ -8377,7 +9146,9 @@ async function serveHealth(req, res, url) {
     readiness,
     version: VERSION,
     protocol: { version: PROTOCOL_VERSION },
-    capabilities: { ...CAPABILITIES, dshLifecycle: control.supported ? 2 : 0 },
+    capabilities: { ...CAPABILITIES, dshLifecycle: control.supported ? 2 : 0,
+      chatFileUploadMaxBytes: relayHost.uploadLimit(req) ?? CHAT_FILE_LIMIT - 1,
+      filePageUploadMaxBytes: filePageUploadLimit(req) },
     dshControl: control,
     pid: process.pid,
     upstream: UPSTREAM.origin,
@@ -8387,6 +9158,11 @@ async function serveHealth(req, res, url) {
     upstreamStatus,
     upstreamCheckedAt: healthProbeState.checkedAt,
     upstreamChecking: !!healthProbeTask,
+    upstreamPhase: upstreamPhase(),
+    upstreamSource,
+    upstreamEverReachable,
+    ...(upstreamCode ? { upstreamCode } : {}),
+    ...(Number.isFinite(upstreamLatencyMs) ? { upstreamLatencyMs } : {}),
     ...(upstreamError ? { upstreamError } : {}),
     events: eventHealth,
     runtime: runtimeState,
@@ -8430,6 +9206,7 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname.startsWith('/stats')) return serveStats(req, res, url)
     if (url.pathname === '/api/ws-ticket') return serveWsTicket(req, res, url)
     if (url.pathname === '/api/operations') return await serveOperations(req, res, url)
+    if (url.pathname === '/api/events.stream') return serveEventStream(req, res, url)
     if (url.pathname === '/api/events.poll') return serveEventPoll(req, res, url)
     if (url.pathname.startsWith('/remote/')) return proxyApi(req, res, url)
     if (url.pathname.startsWith('/api/')) return proxyApi(req, res, url)
@@ -8614,6 +9391,12 @@ function acceptCollectorClient(req, socket, head, kind, device) {
   if (head?.length) socket.unshift(head)
   socket.setNoDelay(true)
   collectorClients[kind].add(socket)
+  const streamId = new URL(req.url, 'http://dsh-remote.local').searchParams.get('stream')
+  if (/^[a-f0-9]{32}$/.test(streamId || '')) {
+    const id = continuityKey(req.dshRemoteAuth, kind, streamId)
+    continuitySockets.set(id, socket)
+    socket.once('close', () => { if (continuitySockets.get(id) === socket) continuitySockets.delete(id) })
+  }
   eventCollectorState[kind].clients = collectorClients[kind].size
   // 客户端（鸿蒙 lws 等严格 RFC 实现）会发掩码 Ping 并等待 Pong；
   // 网关必须按 RFC6455 回 Pong(0x8A)，且服务端→客户端方向不带掩码位
@@ -8851,6 +9634,9 @@ server.listen(PORT, HOST, () => {
   restoreDshControl()
   relayHost.startSaved()
   void loginAutostart.refresh().catch(() => { console.error('[autostart] refresh failed; reopen login startup settings') })
+  watchUpstreamCookie()
+  watchDshLaunchFile()
+  void discoverUpstream('startup')
   void refreshHealthProbe()
   void dshControlDescription()
   const healthRefresh = setInterval(() => { void refreshHealthProbe(true); void dshControlDescription(true) }, 5000)
@@ -8868,8 +9654,13 @@ server.listen(PORT, HOST, () => {
     console.log('  提示: 监听在 127.0.0.1, 手机请改用 Tailscale serve 或设置 HOST=0.0.0.0')
   }
   console.log('  上游:  ' + UPSTREAM.origin + '  (Ctrl+C 退出)')
-  // 事件轮询缓冲：网关自身上游 WS 采集，断线自动重连
-  void startCompatibleEventCollectors()
+  // Reachability and credential updates drive discovery. The timer covers missed
+  // notifications and a protocol change on a listener whose URL stayed the same.
+  const protocolRecheck = setInterval(() => {
+    if (upstreamApiFlavor === 'unknown') void startCompatibleEventCollectors()
+    else if (!eventCollectorState.mux.connected || !eventCollectorState.host.connected) void detectUpstreamApiFlavor(true)
+  }, UPSTREAM_API_FLAVOR_RECHECK_MS)
+  protocolRecheck.unref?.()
   // 启动 8 秒后首查, 之后每 6 小时查一次 GitHub/镜像最新版
   setTimeout(() => checkForUpdates(false), 8000)
   setInterval(() => checkForUpdates(false), UPDATE_INTERVAL_MS)

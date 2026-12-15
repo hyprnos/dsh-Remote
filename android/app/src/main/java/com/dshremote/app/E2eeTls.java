@@ -43,12 +43,15 @@ public final class E2eeTls {
   // Test-only package overload can trust a local fixture CA. The Android bridge
   // always calls the public overload using the system outer HTTPS trust store.
   static Channel connect(URI relay, String routeToken, byte[] der, String pin, SSLSocketFactory outerFactory) throws Exception {
-    return (Channel) connectTransport(relay, routeToken, der, pin, true, outerFactory);
+    return (Channel) connectTransport(relay, routeToken, der, pin, true, false, outerFactory);
   }
   public static Transport open(URI relay, String routeToken, byte[] der, String pin, boolean encrypted) throws Exception {
-    return connectTransport(relay, routeToken, der, pin, encrypted, (SSLSocketFactory) SSLSocketFactory.getDefault());
+    return open(relay, routeToken, der, pin, encrypted, false);
   }
-  private static Transport connectTransport(URI relay, String routeToken, byte[] der, String pin, boolean encrypted, SSLSocketFactory outerFactory) throws Exception {
+  public static Transport open(URI relay, String routeToken, byte[] der, String pin, boolean encrypted, boolean fileTraffic) throws Exception {
+    return connectTransport(relay, routeToken, der, pin, encrypted, fileTraffic, (SSLSocketFactory) SSLSocketFactory.getDefault());
+  }
+  private static Transport connectTransport(URI relay, String routeToken, byte[] der, String pin, boolean encrypted, boolean fileTraffic, SSLSocketFactory outerFactory) throws Exception {
     if (encrypted) certificate(der, pin); // No automatic fallback on validation failure.
     if (!"https".equals(relay.getScheme()) || relay.getHost() == null || relay.getRawUserInfo() != null
         || !"/relay/v1/e2ee".equals(relay.getRawPath()) || relay.getRawQuery() != null || relay.getRawFragment() != null
@@ -62,9 +65,10 @@ public final class E2eeTls {
       String host = relay.getHost() + (port == 443 ? "" : ":" + port);
       String upgrade = encrypted ? "dsh-e2ee-v1" : "dsh-relay-plain-v1";
       outer.getOutputStream().write(("GET " + (encrypted ? "/relay/v1/e2ee" : "/relay/v1/plain") + " HTTP/1.1\r\nHost: " + host
-          + "\r\nConnection: Upgrade\r\nUpgrade: " + upgrade + "\r\nAuthorization: DSHRelay " + routeToken + "\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+          + "\r\nConnection: Upgrade\r\nUpgrade: " + upgrade + "\r\nAuthorization: DSHRelay " + routeToken
+          + (fileTraffic ? "\r\nX-DSH-Relay-Traffic: file" : "") + "\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
       String header = readHeader(outer.getInputStream(), 16384);
-      if (!header.startsWith("HTTP/1.1 101 ") || !header.toLowerCase(java.util.Locale.ROOT).contains("\r\nupgrade: " + upgrade + "\r\n")) throw new IOException("E2EE_RELAY_REJECTED");
+      if (!header.startsWith("HTTP/1.1 101 ") || !header.toLowerCase(java.util.Locale.ROOT).contains("\r\nupgrade: " + upgrade + "\r\n")) throw rejection(outer, header);
       if (!encrypted) { outer.setSoTimeout(120000); return new PlainChannel(outer); }
       SSLContext context = SSLContext.getInstance("TLS");
       context.init(null, new TrustManager[]{new X509TrustManager() {
@@ -85,6 +89,55 @@ public final class E2eeTls {
     } catch (Exception error) { outer.close(); throw error; }
     finally { deadline.cancel(false); }
   }
+  /** A broker-side rejection: 403 is terminal for this pairing, 503/429 are retryable. */
+  static final class RelayRejected extends IOException {
+    final int status;
+    final long retryAfterMs;
+    RelayRejected(int status, String code, long retryAfterMs) {
+      super(code);
+      this.status = status;
+      this.retryAfterMs = retryAfterMs;
+    }
+  }
+
+  private static IOException rejection(Socket socket, String header) {
+    int status = 0;
+    try { status = Integer.parseInt(header.substring(9, 12)); } catch (Exception ignored) {}
+    String code = "E2EE_RELAY_REJECTED";
+    long retryAfterMs = 0;
+    try {
+      String lower = header.toLowerCase(java.util.Locale.ROOT);
+      int retryAt = lower.indexOf("\r\nretry-after:");
+      if (retryAt >= 0) {
+        int end = header.indexOf('\r', retryAt + 14);
+        if (end > 0) retryAfterMs = Math.max(0, Long.parseLong(header.substring(retryAt + 14, end).trim())) * 1000;
+      }
+      int lengthAt = lower.indexOf("\r\ncontent-length:");
+      if (lengthAt >= 0) {
+        int end = header.indexOf('\r', lengthAt + 17);
+        int length = end > 0 ? Integer.parseInt(header.substring(lengthAt + 17, end).trim()) : 0;
+        if (length > 0 && length <= 2048) {
+          String body = readBody(socket.getInputStream(), length);
+          java.util.regex.Matcher match = java.util.regex.Pattern
+            .compile("\"error\"\\s*:\\s*\"([A-Z0-9_]{3,64})\"").matcher(body);
+          if (match.find()) code = match.group(1);
+        }
+      }
+    } catch (Exception ignored) {}
+    return new RelayRejected(status, code, retryAfterMs);
+  }
+
+  private static String readBody(InputStream in, int length) throws IOException {
+    byte[] data = new byte[length];
+    int offset = 0;
+    while (offset < length) {
+      int read = in.read(data, offset, length - offset);
+      if (read < 0) break;
+      offset += read;
+    }
+    return new String(data, 0, offset, StandardCharsets.UTF_8);
+  }
+
   static String readHeader(InputStream in, int max) throws IOException {
     ByteArrayOutputStream out = new ByteArrayOutputStream(); int state = 0; long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
     byte[] end = new byte[]{13,10,13,10};

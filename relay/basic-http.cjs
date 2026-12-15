@@ -1,17 +1,12 @@
 'use strict'
 const { Transform } = require('node:stream')
 const { fault } = require('./registry.cjs')
-const { basicPolicy } = require('./basic-policy.cjs')
+const { basicPolicy, rejectOverrides } = require('./basic-policy.cjs')
 
 const MIB = 1024 * 1024
 const REQUEST_LIMIT = 16 * MIB
 const RESPONSE_LIMIT = 24 * MIB
 const UPDATE_LIMIT = 64 * MIB
-const ROUTING_OVERRIDES = ['x-http-method', 'x-http-method-override', 'x-method-override', 'x-original-url', 'x-rewrite-url', 'x-forwarded-uri', 'x-forwarded-prefix']
-
-function rejectOverrides(req) {
-  if (ROUTING_OVERRIDES.some(name => Object.hasOwn(req.headers, name))) throw fault('RELAY_ROUTING_OVERRIDE_NOT_ALLOWED', 403)
-}
 
 const RPC = new Set(`
   agentPresets.list permissionPresets.catalog skills.list host.describe
@@ -25,7 +20,7 @@ const RPC = new Set(`
   credentials.describe credentials.set credentials.unset llm.providers llm.discoverModels
 `.trim().split(/\s+/))
 const OPERATIONS = new Set(`
-  session.fork session.create session.prompt session.updateQueue session.selectModel
+  session.fork session.create session.prompt session.continue session.updateQueue session.selectModel
   session.rename session.cancel workspace.create workspace.archiveSession
   goal.edit goal.pause goal.resume goal.complete goal.clear
 `.trim().split(/\s+/))
@@ -76,6 +71,21 @@ const WEB_ASSETS = new Set(`
 `.trim().split(/\s+/))
 const UPDATE_ASSETS = new Set(['dsh-remote.apk', 'dsh-remote-harmonyos.hap', 'dsh-remote-harmonyos-unsigned.hap'])
 
+// App shells run on https://localhost, so reading an image with the Authorization
+// header is cross-origin: the browser sends an OPTIONS preflight before the GET.
+// basicPolicy rejects every /fs/* route, which silently killed image previews on
+// basic relay even though the GET itself is allowed. Mirror only the preflight of
+// an image read; the GET still passes basicPolicy and imageResponse afterwards.
+function imagePreflight(req) {
+  if (req.method !== 'OPTIONS' || req.url.split('?', 1)[0] !== '/fs/file') return false
+  const method = String(req.headers['access-control-request-method'] || '').toUpperCase()
+  if (method !== 'GET' && method !== 'HEAD') return false
+  if (/(^|,)\s*range\s*(,|$)/i.test(String(req.headers['access-control-request-headers'] || ''))) return false
+  const url = new URL(req.url, 'http://relay.invalid')
+  if (url.searchParams.getAll('path').length !== 1) return false
+  return /\.(?:png|jpe?g|gif|webp)$/i.test(url.searchParams.get('path') || '')
+}
+
 function basicHttp(req) {
   rejectOverrides(req)
   // Decide on the exact path that will go on the wire. Do not authorize a
@@ -84,7 +94,8 @@ function basicHttp(req) {
   if (!/^\/[A-Za-z0-9_./-]*$/.test(route) || route.includes('//') || /(?:^|\/)\.{1,2}(?:\/|$)/.test(route)) {
     throw fault('FILE_TRANSFER_NOT_ALLOWED', 403)
   }
-  const mode = basicPolicy(req)
+  const preflight = imagePreflight(req)
+  const mode = preflight ? null : basicPolicy(req)
   const image = mode === 'attachment' && req.method !== 'POST' ? null : mode
   const read = READ_ROUTES.has(route)
   const write = WRITE_ROUTES.has(route) || route.startsWith('/api/') && RPC.has(route.slice(5))
@@ -95,7 +106,7 @@ function basicHttp(req) {
   const page = ['', 'admin', 'admin/', 'desktop', 'desktop/'].includes(asset) || WEB_ASSETS.has(asset) || skin || iconScript
   const update = UPDATE_ASSETS.has(asset)
   const handoff = route === '/handoff' && ['PUT', 'DELETE'].includes(req.method)
-  const api = read || write
+  const api = read || write || preflight
   const allowedApi = (read && readMethod) || (write && req.method === 'POST') || (api && req.method === 'OPTIONS') || handoff
   if (!image && !allowedApi && !(readMethod && (page || update))) {
     throw fault('RELAY_ROUTE_NOT_ALLOWED', 403)
@@ -104,7 +115,7 @@ function basicHttp(req) {
   if (Number(req.headers['content-length']) > requestBytes || (!requestBytes && req.headers['transfer-encoding'])) {
     throw fault('BODY_TOO_LARGE', 413)
   }
-  return { image, api, route, requestBytes, responseBytes: update ? UPDATE_LIMIT : RESPONSE_LIMIT }
+  return { image, api, route, requestBytes, responseBytes: update ? UPDATE_LIMIT : RESPONSE_LIMIT, ...(preflight ? { preflight: true } : {}) }
 }
 
 function validateOperation(route, body) {

@@ -18,7 +18,7 @@ const { Registry, signingText } = require('../relay/registry.cjs')
 const { createBroker } = require('../relay/broker.cjs')
 const { RelayClient, enroll, gatewayAddress } = require('../relay/client.cjs')
 const { line, send, link } = require('../relay/wire.cjs')
-const { DailyQuota, DAILY_BYTES, dayAt, resetAt } = require('../relay/quota.cjs')
+const { DailyQuota, MonthlyQuota, DAILY_BYTES, dayAt, resetAt } = require('../relay/quota.cjs')
 const { RelayHost } = require('../relay/host.cjs')
 const { E2eeEndpoint } = require('../relay/e2ee-endpoint.cjs')
 const { generateIdentity, HOSTNAME } = require('../relay/e2ee-identity.cjs')
@@ -128,6 +128,15 @@ async function fixture(t, hostCount = 2, extra = {}) {
         req.pipe(upstream)
         return
       }
+      // The real gateway answers the /fs/file preflight before authentication.
+      if (req.method === 'OPTIONS' && req.url.split('?', 1)[0] === '/fs/file') {
+        res.writeHead(204, {
+          'access-control-allow-origin': String(req.headers.origin || '*'),
+          'access-control-allow-headers': 'authorization, content-type, x-dsh-remote-client',
+          'access-control-allow-methods': 'GET, HEAD',
+        })
+        return res.end()
+      }
       if (req.headers.authorization !== 'Bearer ' + token) { res.writeHead(401); return res.end('unauthorized') }
       if (req.url === '/fs/file?path=image.png') { res.writeHead(200, { 'content-type': 'image/png' }); return res.end(Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), Buffer.alloc(20)])) }
       if (req.url === '/fs/file?path=fake.png') { res.writeHead(200, { 'content-type': 'image/png' }); return res.end('this is a text file') }
@@ -183,13 +192,18 @@ async function fixture(t, hostCount = 2, extra = {}) {
       devices=new DeviceStore(deviceRoot,identity)
       devicePair=devices.create({label:name,expiresAt:config.expiresAt,publicUrl:config.publicUrl}).pairing
     }
-    const endpoint = identity ? new E2eeEndpoint({ identity, target: { host: '127.0.0.1', port: gatewayPort }, policy: basic ? 'sponsor-basic' : 'standard', expiresAt: config.expiresAt, devices }) : null
+    let use
+    const endpoint = identity ? new E2eeEndpoint({ identity, target: { host: '127.0.0.1', port: gatewayPort }, policy: basic ? 'sponsor-basic' : 'standard', expiresAt: config.expiresAt, devices,
+      allowFiles: () => use?.fileTransfer === true, allowSmallUploads: () => use?.remainingBytes > 0,
+      requireFileLane: () => extra.fileLane && use?.basicReserveBytes > 0 }) : null
     if (endpoint) cleanupTasks.push(() => endpoint.close())
-    const e2ee = endpoint ? { routeTokenHash: crypto.createHash('sha256').update(identity.routeToken).digest('hex'), policy: endpoint.policy, accept: socket => endpoint.accept(socket), ...(extra.allowPlain ? { allowPlain: true, acceptPlain: socket => endpoint.acceptPlain(socket) } : {}) } : undefined
+    const e2ee = endpoint ? { routeTokenHash: crypto.createHash('sha256').update(identity.routeToken).digest('hex'), policy: endpoint.policy, fileLane: extra.fileLane, accept: (socket, file) => endpoint.accept(socket, file),
+      ...(extra.allowPlain ? { allowPlain: true, acceptPlain: (socket, file) => endpoint.acceptPlain(socket, file) } : {}) } : undefined
     if(devices)e2ee.devices=devices.routes()
     const client = new RelayClient({ ...config, privateKey: pair.privateKey, gateway: `http://127.0.0.1:${gatewayPort}`, ca: cert, reconnectMs: 30, poolSize: 3, e2ee })
+    client.on('usage', usage => { use = usage })
     client.start(); clients.push(client)
-    hosts.push({ name, token, gateway, gatewayPort, issued, pair, config, client, identity, received, devices, devicePair, domain: `${name}.relay.test` })
+    hosts.push({ name, token, gateway, gatewayPort, issued, pair, config, client, identity, received, devices, devicePair, domain: `${name}.relay.test`, get usage() { return use } })
   }
   await until(() => broker.stats().filter(s => s.online && s.pooled >= 2).length === hostCount)
   return { root, file, registry, broker, port, tunnelPort, hosts, clients, cleanupTasks, replaceBroker: value => { broker = value } }
@@ -203,6 +217,42 @@ function websocket(port, host, route = '/events') {
     req.end()
   })
 }
+
+test('operations shows quota and active device counts from a real broker connection', async t => {
+  const operationsToken = 'B'.repeat(43)
+  const sponsor = { adminToken: 'isolated-broker-sponsor-admin-123456789', operationsToken }
+  const f = await fixture(t, 1, { e2ee: true, devices: true, basicE2ee: true, sponsor })
+  const host = f.hosts[0]
+  const read = async () => {
+    const response = await request(f.port, 'localhost', '/sponsor/api/operations', { token: operationsToken })
+    assert.equal(response.status, 200)
+    const body = response.body.toString()
+    assert.ok(!body.includes(host.devicePair.deviceId))
+    assert.ok(!body.includes(host.issued.grant.id))
+    return JSON.parse(body)
+  }
+  const online = await read()
+  assert.deepEqual(online.hosts, { active: 1, bound: 1, online: 1, paired: 1, devices: 1, pairingUnknown: 0 })
+  assert.equal(online.quota.limitBytes, 5_000_000_000)
+  assert.equal(online.quota.remainingBytes, online.quota.limitBytes)
+
+  const device = { ...host.devicePair, relayUrl: `https://${host.domain}:${f.port}/relay/v1/e2ee` }
+  const connection = await connectRelay(device, { ca: cert, lookup: localLookup })
+  const data = JSON.stringify({ type: 'client-request', method: 'session.list', payload: {} })
+  const response = await inner(connection, host, '/api/session.list', {
+    data, device, headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(data) }
+  })
+  assert.equal(response.status, 200)
+  connection.destroy()
+  const used = await read()
+  assert.ok(used.quota.usedBytes > 0)
+  assert.ok(used.traffic.samples.at(-1).bytes > 0)
+
+  host.client.stop()
+  await until(() => f.broker.stats().every(row => !row.online))
+  const offline = await read()
+  assert.deepEqual(offline.hosts, { active: 1, bound: 1, online: 0, paired: 0, devices: 0, pairingUnknown: 1 })
+})
 
 function paired(f, host) {
   return { ...createPairing(host.identity.certificate, HOSTNAME), routeToken: host.identity.routeToken,
@@ -248,7 +298,7 @@ test('relay devices: outer routing and inner authorization are independent; revo
   assert.equal((await inner(await open(a),a,'/private')).status,403)
   assert.equal((await inner(await open(a),a,'/private',{device:pair(b)})).status,403)
   const legacy=paired(f,a)
-  await assert.rejects(connectRelay(legacy,{ca:cert,lookup:localLookup}),/E2EE_RELAY_REJECTED/)
+  await assert.rejects(connectRelay(legacy,{ca:cert,lookup:localLookup}),/INVALID_RELAY_ROUTE_TOKEN/)
   const ws=await inner(await open(a),a,'/events',{device:pair(a),upgrade:true})
   assert.equal(ws.status,101);ws.socket.on('data',()=>{});ws.socket.on('error',()=>{})
   const closed=once(ws.socket,'close');a.devices.revoke(a.devicePair.deviceId);await closed
@@ -310,6 +360,123 @@ test('relay E2EE: opaque traffic honors monthly quota, revocation, and tenant is
   bws.socket.resume()
   const revoked = once(bws.socket, 'close'); f.registry.revoke(b.issued.grant.id); await revoked
   await assert.rejects(connect(b), { status: 403 })
+})
+
+for (const encrypted of [false, true]) test(`basic chat uploads and full pack transfers over ${encrypted ? 'end-to-end encryption' : 'direct HTTPS'}`, async t => {
+  const f = await fixture(t, 1, { e2ee: encrypted, basicHost: 'alpha' })
+  const [host] = f.hosts
+  const id = host.issued.grant.id
+  const open = (route, options = {}) => encrypted
+    ? connectRelay(paired(f, host), { ca: cert, lookup: localLookup }).then(socket => inner(socket, host, route, options))
+    : request(f.port, host.domain, route, { token: host.token, ...options })
+
+  assert.equal((await open('/fs/file?path=report.txt')).status, 403)
+  assert.equal((await open('/fs/list?path=docs')).status, 200)
+  const chatUpload = size => '/fs/upload?' + new URLSearchParams({ chatSessionId: 'fixture', fileName: 'report.txt', uploadId: 'f'.repeat(32), size, offset: 0 })
+  const data = 'conversation file'
+  const uploadOptions = { method: 'POST', data, headers: { 'content-type': 'application/octet-stream', 'content-length': String(Buffer.byteLength(data)) } }
+  await until(() => host.usage?.remainingBytes > 0)
+  const denied = await open(chatUpload(5_000_001), uploadOptions)
+  assert.equal(denied.status, 413)
+  assert.equal(JSON.parse(denied.body).error, 'BASIC_CHAT_UPLOAD_TOO_LARGE')
+  assert.equal((await open(chatUpload(5_000_000) + '&size=1', uploadOptions)).status, 403)
+  assert.equal((await open(chatUpload(1), uploadOptions)).status, 403)
+  assert.equal((await open(chatUpload(5_000_000) + '&path=docs', uploadOptions)).status, 403)
+  assert.equal((await open('/api/session/uploadFileBinary', uploadOptions)).status, 403)
+  assert.equal((await open(chatUpload(5_000_000), { ...uploadOptions, token: 'invalid' })).status, 401)
+  const preflight = { method: 'OPTIONS', headers: { origin: 'https://localhost', 'access-control-request-method': 'POST' } }
+  assert.equal((await open(chatUpload(5_000_000), preflight)).status, 200)
+  const basicChat = await open(chatUpload(5_000_000), uploadOptions)
+  assert.equal(basicChat.status, 200)
+  assert.equal(JSON.parse(basicChat.body).bytes, Buffer.byteLength(data))
+  assert.ok(f.broker.monthlyQuota.view(id).usedBytes >= Buffer.byteLength(data))
+  const target = 'path=docs&name=report.txt&session=fixture-upload'
+  assert.equal((await open('/fs/upload-probe?' + target)).status, 200)
+  assert.equal((await open('/fs/upload-control?' + target + '&action=cancel', { method: 'POST' })).status, 200)
+  const workspaceUpload = size => '/fs/upload?' + target + '&offset=0&size=' + size
+  assert.equal((await open(workspaceUpload(5_000_000), uploadOptions)).status, 200)
+  assert.equal((await open(workspaceUpload(5_000_001), uploadOptions)).status, 413)
+  assert.equal((await open(workspaceUpload(1), uploadOptions)).status, 403, 'body cannot exceed the declared remaining size')
+  assert.equal((await open('/fs/upload?' + target, uploadOptions)).status, 403, 'no raw upload with an unspecified total')
+  assert.equal((await open('/fs/mkdir?path=docs&name=new', { method: 'POST' })).status, 403)
+  f.registry.change(state => {
+    const grant = state.grants.find(item => item.id === id)
+    grant.sponsorPeriods = [{ startsAt: grant.periodStartsAt, expiresAt: grant.expiresAt, anchorDay: 23, packIds: ['order:0:0'] }]
+  })
+  await until(() => host.usage?.fileTransfer)
+  assert.equal(host.usage.limitBytes, 10e9)
+  assert.equal((await open('/fs/file?path=report.txt', { token: 'wrong-token' })).status, 401)
+  assert.equal((await open('/fs/file?path=report.txt')).status, 200)
+  const uploaded = await open('/fs/upload?path=docs', { method: 'POST', data: 'test-content' })
+  assert.equal(uploaded.status, 200)
+  assert.equal(JSON.parse(uploaded.body).bytes, 12)
+  const chatFile = await open(chatUpload(5_000_001), uploadOptions)
+  assert.equal(chatFile.status, 200)
+  assert.equal(JSON.parse(chatFile.body).bytes, Buffer.byteLength(uploadOptions.data))
+  const monthly = f.broker.monthlyQuota
+  const view = monthly.view(id)
+  assert.equal(monthly.consume(id, view.remainingBytes), true)
+  if (encrypted) {
+    // Pack fallback must also cover the encrypted tunnel, not just direct HTTPS.
+    assert.equal((await open('/health')).status, 200)
+    await until(() => host.usage?.exhausted)
+    assert.equal((await open(chatUpload(5_000_000), uploadOptions)).status, 403)
+  } else {
+    const before = monthly.view(id).fallbackUsedBytes
+    assert.equal((await open(chatUpload(5_000_000), uploadOptions)).status, 429)
+    assert.equal(monthly.view(id).fallbackUsedBytes, before)
+    assert.equal((await open('/fs/file?path=report.txt')).status, 403)
+    assert.equal((await open('/health')).status, 200)
+  }
+  assert.ok(monthly.view(id).fallbackUsedBytes > 0)
+})
+
+for (const encrypted of [false, true]) test('basic reserve protects interactive traffic over ' + (encrypted ? 'E2EE' : 'HTTPS'), async t => {
+  const f = await fixture(t, 1, { basicHost: 'alpha', e2ee: encrypted, fileLane: true, quotaOptions: { limit: 500_000 } })
+  const [host] = f.hosts, id = host.issued.grant.id
+  const quota = f.broker.monthlyQuota
+  const open = async (route, options = {}, fileTraffic = false) => encrypted
+    ? inner(await connectRelay(paired(f, host), { ca: cert, lookup: localLookup, fileTraffic }), host, route, options)
+    : request(f.port, host.domain, route, { token: host.token, ...options })
+  const upload = '/fs/upload?path=docs&name=reserve.txt&session=fixture&offset=0&size=1'
+  const options = { method: 'POST', data: 'x', headers: { origin: 'https://localhost', 'content-length': '1', 'content-type': 'application/octet-stream' } }
+  const fresh = quota.view(id)
+  assert.equal(fresh.basicReserveBytes, 100_000)
+  assert.ok(fresh.fileRemainingBytes <= 400_000)
+  if (encrypted) {
+    await until(() => host.usage?.basicReserveBytes === 100_000)
+    assert.equal((await open(upload, options)).status, 403)
+  }
+  assert.equal((await open(upload, options, true)).status, 200)
+  const share = quota.view(id).fileRemainingBytes
+  assert.equal(quota.consume(id, share), true, 'ordinary requests may spend the entire shared portion')
+  if (encrypted) {
+    await assert.rejects(open(upload, options, true), { code: 'FILE_QUOTA_EXCEEDED', status: 429 })
+  } else {
+    const denied = await open(upload, options)
+    assert.equal(denied.status, 429)
+    assert.equal(JSON.parse(denied.body).error, 'FILE_QUOTA_EXCEEDED')
+    assert.equal(denied.headers['access-control-allow-origin'], 'https://localhost')
+  }
+  assert.equal(quota.view(id).remainingBytes, 100_000)
+  assert.equal((await open('/health')).status, 200)
+  assert.equal((await open('/fs/list')).status, 200)
+  assert.ok(quota.view(id).remainingBytes > 0)
+})
+
+test('offline E2EE host answers with a retryable HOST_OFFLINE', async t => {
+  const f = await fixture(t, 1, { e2ee: true, basicE2ee: true }), [a] = f.hosts
+  a.client.stop()
+  await until(() => !f.broker.stats().find(row => row.grantId === a.issued.grant.id).online)
+  await assert.rejects(connectRelay(paired(f, a), { ca: cert, lookup: localLookup }), error =>
+    error.code === 'HOST_OFFLINE' && error.status === 503 && error.retryAfterMs === 1000)
+})
+
+test('E2EE upgrade attempts are rate limited per tenant', async t => {
+  const f = await fixture(t, 1, { e2ee: true, basicE2ee: true, tenantUpgradeRate: 1, tenantUpgradeBurst: 1 }), [a] = f.hosts
+  const open = () => connectRelay(paired(f, a), { ca: cert, lookup: localLookup })
+  const first = await open(); first.destroy()
+  await assert.rejects(open(), error => error.status === 429 && error.code === 'HOST_BUSY' && error.retryAfterMs === 1000)
 })
 
 test('relay optional encryption: explicit HTTPS-only choice keeps policy and quota, while default still encrypts', async t => {
@@ -499,6 +666,26 @@ test('sponsor broker blocks file transfers while allowing chat images and normal
   assert.equal((await request(f.port, b.domain, '/private', { token: b.token })).status, 200)
 })
 
+test('basic relay forwards the image read preflight and still rejects non-image ones', async t => {
+  const f = await fixture(t, 2, { basicHost: 'alpha' }), [a] = f.hosts
+  const preflight = route => request(f.port, a.domain, route, { method: 'OPTIONS', headers: {
+    origin: 'https://localhost',
+    'access-control-request-method': 'GET',
+    'access-control-request-headers': 'authorization,x-dsh-remote-client',
+  } })
+  const allowed = await preflight('/fs/file?path=' + encodeURIComponent('C:\\shots\\screen.png'))
+  assert.equal(allowed.status, 204)
+  assert.equal(allowed.headers['access-control-allow-origin'], 'https://localhost')
+  for (const route of [
+    '/fs/file?path=' + encodeURIComponent('C:\\secret\\notes.txt'),
+    '/fs/file?path=image.png&path=other.png',
+    '/fs/preview?path=' + encodeURIComponent('C:\\shots\\screen.png'),
+  ]) assert.equal((await preflight(route)).status, 403, route)
+  // A preflight never authorizes the body: the GET still goes through the image guard.
+  assert.equal((await request(f.port, a.domain, '/fs/file?path=image.png', { token: a.token })).status, 200)
+  assert.equal((await request(f.port, a.domain, '/fs/file?path=fake.png', { token: a.token })).status, 403)
+})
+
 test('sponsor HTTP permits normal clients, validates operations, and blocks renamed file routes before forwarding', async t => {
   const f = await fixture(t, 1, { basicE2ee: true }), [host] = f.hosts
   const call = (url, options) => request(f.port, host.domain, url, { token: host.token, ...options })
@@ -517,7 +704,10 @@ test('sponsor HTTP permits normal clients, validates operations, and blocks rena
     assert.equal((await call('/api/' + method, { method: 'POST',
       data: JSON.stringify({ type: 'client-request', method, payload: {} }) })).status, 200)
   }
-  assert.equal((await call('/api/operations?id=fixture', { method: 'POST', data: '{"method":"session.prompt","payload":{}}' })).status, 200)
+  for (const method of ['session.prompt', 'session.continue']) {
+    assert.equal((await call('/api/operations?id=fixture', { method: 'POST',
+      data: JSON.stringify({ method, payload: { sessionId: 'fixture', ...(method === 'session.continue' ? { ending: 12 } : {}) } }) })).status, 200)
+  }
   const before = host.received.length
   for (const [url, options] of [
     ['/streaming-backup', {}], ['/renamed.js', {}], ['/api/session.backup', { method: 'POST', data: '{}' }],
@@ -526,6 +716,7 @@ test('sponsor HTTP permits normal clients, validates operations, and blocks rena
     ['/health', { headers: { 'x-original-url': '/fs/list' } }],
     ['/api/session.history', { method: 'POST', data: '{}', headers: { 'x-http-method-override': 'PUT' } }],
     ['/api/session.history', { method: 'POST', data: '{"method":"session.export","payload":{}}' }],
+    ['/api/session.continue', { method: 'POST', data: '{"type":"client-request","method":"session.continue","payload":{}}' }],
     ['/api/operations?id=fixture', { method: 'POST', data: '{"method":"arbitrary.backup","payload":{}}' }],
   ]) assert.equal((await call(url, options)).status, 403, url)
   assert.equal(host.received.length, before)
@@ -597,14 +788,13 @@ test('relay authorization: concurrent activation binds exactly one key and hides
   assert.equal((await request(f.port, 'localhost', '/admin')).status, 404)
 })
 
-test('relay file lane limits concurrency while ordinary RPC stays available', async t => {
+test('relay file lane allows five concurrent transfers and rejects the sixth', async t => {
   const f = await fixture(t); const a = f.hosts[0]
-  const first = request(f.port, a.domain, '/fs/slow', { token: a.token })
-  const second = request(f.port, a.domain, '/fs/slow', { token: a.token })
-  await until(() => f.broker.stats().find(s => s.grantId === a.issued.grant.id).active >= 2)
+  const pending = Array.from({ length: 5 }, () => request(f.port, a.domain, '/fs/slow', { token: a.token }))
+  await until(() => f.broker.stats().find(s => s.grantId === a.issued.grant.id).active >= 5)
   assert.equal((await request(f.port, a.domain, '/fs/third', { token: a.token })).status, 429)
   assert.equal((await request(f.port, a.domain, '/private', { token: a.token })).status, 200)
-  assert.deepEqual((await Promise.all([first, second])).map(r => r.body.toString()), ['firstlast', 'firstlast'])
+  assert.deepEqual((await Promise.all(pending)).map(r => r.body.toString()), Array(5).fill('firstlast'))
   const payload = crypto.randomBytes(128 * 1024)
   const start = performance.now()
   const result = await request(f.port, a.domain, '/fs/upload', { token: a.token, method: 'PUT', data: payload, headers: { 'content-length': payload.length } })
@@ -627,6 +817,14 @@ test('relay WebSocket: preserves initial frames and bidirectional RFC6455 Ping/P
   ws.socket.write(Buffer.concat([Buffer.from([0x89, 0x80 | text.length]), mask, Buffer.from(text.map((v, i) => v ^ mask[i % 4]))]))
   await until(() => incoming.includes(Buffer.concat([Buffer.from([0x8a, 5]), text])))
   assert.equal(ws.res.statusCode, 101)
+})
+
+test('WebSocket channels do not consume the HTTP request budget', async t => {
+  const f = await fixture(t, 1, { channelLimit: 2 }); const host = f.hosts[0]
+  const live = [await websocket(f.port, host), await websocket(f.port, host)]
+  t.after(() => { for (const item of live) item.socket.destroy() })
+  await until(() => (f.broker.stats().find(row => row.grantId === host.issued.grant.id)?.ws || 0) >= 2)
+  assert.equal((await request(f.port, host.domain, '/health', { token: host.token })).status, 200)
 })
 
 test('relay revocation: closes existing WebSockets and active HTTP, preserves other tenant', async t => {
@@ -701,6 +899,18 @@ test('relay live host cannot be displaced by a duplicate connection', async t =>
   assert.equal((await request(f.port, a.domain, '/private', { token: a.token })).status, 200)
 })
 
+test('half-open control is replaced after two missed heartbeats', async t => {
+  const f = await fixture(t); const a = f.hosts[0]
+  // Keep the TCP session open but stop reading, so the broker sees no pongs.
+  a.client.context.socket.pause()
+  const replacement = new RelayClient({ ...a.config, privateKey: a.pair.privateKey, gateway: `http://127.0.0.1:${a.gatewayPort}`, ca: cert, reconnectMs: 100 })
+  t.after(() => replacement.stop()); replacement.start()
+  await pause(400)
+  assert.equal(replacement.context, null, 'a responsive control still wins')
+  await until(() => replacement.context !== null, 8000)
+  assert.equal((await request(f.port, a.domain, '/private', { token: a.token })).status, 200)
+})
+
 test('relay restarts reconnect without exchanging activation codes again', async t => {
   const f = await fixture(t); const a = f.hosts[0]
   await f.broker.close()
@@ -755,6 +965,22 @@ test('relay client CLI stop actually terminates its control connection and proce
   assert.equal(stopped.status, 0)
   const [code] = await exited; assert.equal(code, 0)
   await until(() => f.broker.stats().every(s => !s.online))
+})
+
+test('basic file reservation survives restart without drawing down the reserved gigabyte', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-file-reserve-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const file = path.join(root, 'monthly-quota.json'), id = 'a'.repeat(16)
+  const grant = { plan: 'sponsor-basic', periodStartsAt: 1, expiresAt: 100_000, packIds: [] }
+  const registry = { get: () => grant }
+  const before = new MonthlyQuota(file, registry)
+  assert.equal(before.consume(id, 4_000_000_000, false, grant, true), true)
+  assert.equal(before.consume(id, 1, false, grant, true), false)
+  const after = new MonthlyQuota(file, registry)
+  assert.equal(after.view(id).remainingBytes, 1_000_000_000)
+  assert.equal(after.view(id).fileRemainingBytes, 0)
+  assert.equal(after.consume(id, 1_000_000_000), true)
+  assert.equal(after.view(id).exhausted, true)
 })
 
 test('relay daily quota: decimal 5GB, Beijing midnight, durable reservations and no restart reset', t => {
@@ -837,7 +1063,8 @@ for (const encrypted of [false, true, 'default']) test('relay gateway settings: 
     PORT: String(gatewayPort), HOST: '127.0.0.1', TOKEN: 'relay-settings-admin-test', DSH_UPSTREAM: 'http://127.0.0.1:1',
     DSH_REMOTE_DSH_CONTROL_MODE: 'disabled', UPDATE_CHECK_URL: 'http://127.0.0.1:1', DSH_REMOTE_ANNOUNCEMENTS_URL: '',
     DSH_REMOTE_RELAY_E2EE: encrypted ? '1' : '0',
-    HTTP_PROXY: '', HTTPS_PROXY: '', ALL_PROXY: '', NO_PROXY: '*' }
+    HTTP_PROXY: '', HTTPS_PROXY: '', ALL_PROXY: '', NO_PROXY: '*',
+    http_proxy: '', https_proxy: '', all_proxy: '', no_proxy: '*' }
   // Do not inherit real profile/file overrides from the invoking shell.
   if (encrypted === 'default') delete env.DSH_REMOTE_RELAY_E2EE
   for (const name of ['TOKEN_FILE','DSH_REMOTE_DEVICE_KEYS','DSH_REMOTE_RELAY_STATE','DSH_REMOTE_NOTES','DSH_REMOTE_WORKBENCH','DSH_REMOTE_CRASH_LOG_FILE','DSH_REMOTE_DSH_COOKIE_FILE','DSH_REMOTE_PAIR_LOG']) delete env[name]
@@ -848,17 +1075,18 @@ for (const encrypted of [false, true, 'default']) test('relay gateway settings: 
   }
   const stop = async () => { if (child && child.exitCode===null) { const done=once(child,'exit');child.kill();await done } }
   f.cleanupTasks.push(stop)
-  const api = async (route, payload, token=env.TOKEN) => {
-    const res = await fetch(base+route,{method:payload===undefined?'GET':'POST',headers:{authorization:'Bearer '+token,'content-type':'application/json'},...(payload===undefined?{}:{body:JSON.stringify(payload)})})
+  const api = async (route, payload, token=env.TOKEN, extraHeaders = {}) => {
+    const res = await fetch(base+route,{method:payload===undefined?'GET':'POST',headers:{authorization:'Bearer '+token,'content-type':'application/json',...extraHeaders},...(payload===undefined?{}:{body:JSON.stringify(payload)})})
     return { status:res.status, body:await res.json() }
   }
   await start()
   if (encrypted === 'default') {
     const pub=path.join(home,'public');fs.mkdirSync(pub)
     const resource=path.join(pub,'cache.js');fs.writeFileSync(resource,'const a=1;')
-    const stat=fs.statSync(resource),first=await fetch(base+'/cache.js',{headers:{'accept-encoding':'identity'}}),old=first.headers.get('etag')
+    const url=base+'/cache.js?dsr-build='+'a'.repeat(64)
+    const stat=fs.statSync(resource),first=await fetch(url,{headers:{'accept-encoding':'identity'}}),old=first.headers.get('etag')
     await first.text();fs.writeFileSync(resource,'const a=2;');fs.utimesSync(resource,stat.atime,stat.mtime)
-    const changed=await fetch(base+'/cache.js',{headers:{'accept-encoding':'identity','if-none-match':old,'if-modified-since':stat.mtime.toUTCString()}})
+    const changed=await fetch(url,{headers:{'accept-encoding':'identity','if-none-match':old,'if-modified-since':stat.mtime.toUTCString()}})
     assert.equal(changed.status,200);assert.equal(await changed.text(),'const a=2;');assert.notEqual(changed.headers.get('etag'),old)
   }
   assert.equal((await api('/relay',undefined,'invalid')).status,401)
@@ -877,9 +1105,50 @@ for (const encrypted of [false, true, 'default']) test('relay gateway settings: 
     assert.equal(denied,403,'proxy or public Host cannot export pairing credentials: '+JSON.stringify(headers))
   }
   const issued = f.registry.issue({domain:'alpha.relay.test',expiresAt:Date.now()+60000})
-  const activated = await api('/relay',{action:'enroll',key:issued.code})
+  let activated
+  if (encrypted === 'default') {
+    const code = 'dsra_' + issued.grant.id + '.' + crypto.randomBytes(32).toString('base64url')
+    const expiresAt = Date.now() + 30000
+    f.registry.change(state => {
+      const grant = state.grants.find(item => item.id === issued.grant.id)
+      grant.activation = { hash: crypto.createHash('sha256').update(code).digest('hex'), expiresAt, codeHash: grant.codeHash }
+    })
+    const activation = { type: 'dsh-remote-relay-activation', version: 1, code, expiresAt }
+    const payload = { action: 'activate-file', activation }
+    assert.equal((await api('/relay', payload, env.TOKEN, { 'x-forwarded-for': '192.168.1.2' })).status, 403)
+    assert.equal((await api('/relay', { ...payload, activation: { ...activation, origin: 'https://test.invalid' } })).status, 400)
+    assert.equal((await api('/admin/api/device-keys/mode', { enabled: true })).status, 200)
+    const device = await api('/admin/api/device-keys/create', { note: 'activation phone' })
+    assert.equal(device.status, 201)
+    const phoneHeaders = { 'x-dsh-remote-client-id': 'activation-owner' }
+    const submitted = await api('/relay', payload, device.body.entry.token, phoneHeaders)
+    assert.equal(submitted.body.activationRequest.phase, 'pending')
+    const id = submitted.body.activationRequest.id
+    assert.equal((await api('/relay', payload, device.body.entry.token, phoneHeaders)).body.activationRequest.id, id)
+    assert.equal((await api('/relay', undefined, device.body.entry.token, { 'x-dsh-remote-client-id': 'other-device' })).body.activationRequest, undefined)
+    assert.equal(f.registry.get(issued.grant.id).publicKey, null)
+    assert.equal((await api('/relay', { action: 'approve-activation', requestId: id }, device.body.entry.token)).status, 403)
+    assert.equal((await api('/relay', { action: 'approve-activation', requestId: 'another-request' })).status, 409)
+    activated = await api('/relay', { action: 'approve-activation', requestId: id })
+    assert.equal(activated.body.activationRequest.phase, 'bound')
+    assert.equal((await api('/relay', undefined, device.body.entry.token, phoneHeaders)).body.activationId, id)
+    assert.ok(!JSON.stringify(activated.body).includes(code))
+    assert.equal((await api('/relay', payload)).body.activationId, id, 'same imported file is safe to retry on this host')
+    const updates = await api('/api/events.poll?kind=host&wait=0', undefined, device.body.entry.token, phoneHeaders)
+    assert.deepEqual(updates.body.events.map(item => item.event.payload).filter(item => item.type === 'host/relay-activation'),
+      [{ type: 'host/relay-activation', activationId: id }])
+    assert.equal((await api('/admin/api/device-keys/mode', { enabled: false })).status, 200)
+  } else {
+    activated = await api('/relay',{action:'enroll',key:issued.code})
+  }
   assert.equal(activated.status,200,JSON.stringify(activated.body));assert.equal(activated.body.enabled,true)
   if(!encrypted)assert.equal((await api('/relay/e2ee',{action:'enable-encryption'})).status,409,'an explicit operator environment policy cannot be bypassed by the UI')
+  if (encrypted === 'default') {
+    const off = await api('/relay')
+    assert.equal(off.body.e2ee.allowed,true)
+    assert.equal(off.body.e2ee.enabled,false,'new hosts keep encryption off by default')
+    assert.equal((await api('/relay/e2ee',{action:'enable-encryption'})).status,200)
+  }
   await until(()=>f.broker.stats().some(s=>s.online&&s.pooled>=2))
   const identityFile = path.join(home,'.dsh-remote/relay-pilot/integrated/e2ee/identity.json')
   let originalPairing = null
@@ -963,7 +1232,7 @@ for (const encrypted of [false, true, 'default']) test('relay gateway settings: 
     assert.equal((await api('/relay/e2ee')).body.devices[0].active,false)
     await until(()=>f.broker.stats().some(s=>s.online&&s.pooled>=2))
     const p={...originalPairing,relayUrl:`https://alpha.relay.test:${f.port}/relay/v1/e2ee`}
-    await assert.rejects(connectRelay(p,{ca:cert,lookup:localLookup}),/E2EE_RELAY_REJECTED/)
+    await assert.rejects(connectRelay(p,{ca:cert,lookup:localLookup}),/INVALID_RELAY_ROUTE_TOKEN/)
     assert.equal((await api('/relay/e2ee',{action:'rotate-identity',confirm:'wrong'})).status,400)
     const rotated=await api('/relay/e2ee',{action:'rotate-identity',confirm:'REPAIR_ALL_DEVICES'})
     assert.equal(rotated.status,200);assert.notEqual(rotated.body.e2ee.fingerprint,originalPairing.fingerprint);assert.equal(rotated.body.devices.length,0)
@@ -1033,7 +1302,10 @@ test('three-role sponsor flow issues, binds, meters and revokes one gateway thro
   assert.equal((await api('applications/' + draft.id, draft.token, { amount: '1', screenshot, email: 'three-role@example.test' })).status, 200)
   assert.equal((await api('admin/applications/' + draft.id + '/approve', admin, { verified: true, receipt: 'wx-three-role-0001' })).status, 200)
   const { code } = (await api('applications/' + draft.id + '/claim', draft.token)).data
-  const gateway = http.createServer((req, res) => { res.writeHead(req.headers.authorization === 'Bearer ' + access ? 200 : 401, { 'content-type': 'application/json' }); res.end('{"ok":true}') })
+  const gateway = http.createServer((req, res) => {
+    res.writeHead(req.headers.authorization === 'Bearer ' + access ? 200 : 401, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ ok: true, chatFileUploadMaxBytes: host.uploadLimit(req) }))
+  })
   const port = await listen(gateway)
   const host = new RelayHost({ root: path.join(f.root, 'host'), gateway: 'http://127.0.0.1:' + port, origin: 'https://localhost:' + f.port, ca: cert, e2eeEnabled: false })
   f.cleanupTasks.push(async () => { host.stop(); await close(gateway) })
@@ -1044,14 +1316,18 @@ test('three-role sponsor flow issues, binds, meters and revokes one gateway thro
   const domain = new URL(state.publicUrl).hostname
   // The local fixture certificate identifies localhost; Host still routes the random tenant.
   const tenant = route => request(f.port, domain, route, { token: access, servername: 'localhost', agent: false })
-  assert.equal((await tenant('/health')).status, 200)
-  assert.equal((await tenant('/fs/list')).status, 403)
-  assert.equal((await tenant('/fs/list')).status, 403)
+  const health = await tenant('/health')
+  assert.equal(health.status, 200)
+  assert.equal(JSON.parse(health.body).chatFileUploadMaxBytes, 5_000_000)
+  const local = await fetch('http://127.0.0.1:' + port + '/health', { headers: { authorization: 'Bearer ' + access } })
+  assert.equal((await local.json()).chatFileUploadMaxBytes, null)
+  assert.equal((await tenant('/fs/preview')).status, 403)
+  assert.equal((await tenant('/fs/preview')).status, 403)
   assert.equal((await tenant('/health')).status, 200)
   const { applications: [reviewed], alerts } = (await api('admin/applications', admin)).data
   assert.deepEqual(alerts.map(alert => alert.event), ['SPONSOR_RELAY_POLICY_REJECTIONS', 'SPONSOR_RELAY_REQUEST_SURGE'])
   assert.ok(alerts.every(alert => alert.grantId === reviewed.grantId && alert.count === 2))
-  assert.doesNotMatch(JSON.stringify(alerts), /\/fs\/list|three-role-access-token/)
+  assert.doesNotMatch(JSON.stringify(alerts), /\/fs\/preview|three-role-access-token/)
   assert.equal((await api('admin/applications', draft.token)).status, 401)
   assert.equal((await api('config')).data.alerts, undefined)
   assert.equal(reviewed.usage.period, 'month'); assert.equal(reviewed.usage.online, true); assert.equal(reviewed.usage.limitBytes, 5e9)
@@ -1089,45 +1365,54 @@ test('early tester authorization refreshes an already-bound host without re-enro
 test('sponsor diagnostics distinguish relayed 503, broker capacity, client rejection, and missing host link', async t => {
   const admin = 'isolated-diagnostics-test-admin-secret', report = []
   const holds = new Set()
-  const gateway = http.createServer((req, res) => {
-    res.setHeader('content-type', 'application/json')
-    if (req.method === 'POST') {
-      holds.add(res); res.once('close', () => holds.delete(res)); req.resume()
-      return
-    }
-    res.writeHead(503)
-    res.end('{"error":"host-private-error-detail"}')
-  })
-  const gatewayPort = await listen(gateway)
-  t.after(() => close(gateway))
-  const f = await fixture(t, 0, { sponsor: { adminToken: admin },
-    trafficAlerts: { now: () => 1000, highFailures: 2, report: alert => report.push(alert) } })
-  const issued = f.registry.issue({ label: 'diagnostics', domain: 'alpha.relay.test', expiresAt: Date.now() + 60000 })
-  f.registry.change(state => Object.assign(state.grants.find(grant => grant.id === issued.grant.id), { plan: 'sponsor-basic', periodStartsAt: Date.now() }))
-  const pair = keys(), registration = await enroll(`https://localhost:${f.port}`, issued.code, pair.publicKey, cert)
-  const client = new RelayClient({ ...registration, privateKey: pair.privateKey, gateway: `http://127.0.0.1:${gatewayPort}`, ca: cert })
-  f.cleanupTasks.push(() => client.stop())
-  client.start()
-  await until(() => f.broker.stats().some(row => row.online && row.pooled >= 4))
-  const tenant = (route, options = {}) => request(f.port, 'alpha.relay.test', route, { token: 'isolated-private-gateway-token', agent: false, ...options })
+  let alertClock = 1000
+  const operationsToken = 'F'.repeat(43)
+  const f = await fixture(t, 2, { basicE2ee: true, sponsor: { adminToken: admin, operationsToken },
+    trafficAlerts: { now: () => alertClock, highFailures: 2, report: alert => report.push(alert) } })
+  const [alpha, beta] = f.hosts
+  for (const host of f.hosts) {
+    host.gateway.removeAllListeners('request')
+    host.gateway.on('request', (req, res) => {
+      res.setHeader('content-type', 'application/json')
+      if (req.method === 'POST') {
+        holds.add(res); res.once('close', () => holds.delete(res)); req.resume()
+        return
+      }
+      res.writeHead(503)
+      res.end('{"error":"host-private-error-detail"}')
+    })
+  }
+  const tenant = (route, options = {}, host = alpha) => request(f.port, host.domain, route, { token: host.token, agent: false, ...options })
   const readAdmin = token => request(f.port, 'localhost', '/sponsor/api/admin/applications', { token })
-  assert.equal((await tenant('/fs/list')).status, 403)
+  assert.equal((await tenant('/fs/preview')).status, 403)
   for (let attempt = 0; attempt < 3; attempt++) {
     const response = await tenant('/health')
     assert.equal(response.status, 503)
     assert.equal(JSON.parse(response.body).error, 'host-private-error-detail')
   }
-  const rpc = () => tenant('/api/session.list', { method: 'POST', headers: { 'content-type': 'application/json' },
-    data: JSON.stringify({ type: 'client-request', method: 'session.list' }) })
-  const waiting = Promise.allSettled(Array.from({ length: 4 }, rpc))
+  const rpc = host => tenant('/api/session.list', { method: 'POST', headers: { 'content-type': 'application/json' },
+    data: JSON.stringify({ type: 'client-request', method: 'session.list' }) }, host)
+  const batches = []
+  let results
   try {
-    await until(() => holds.size === 4)
-    const capacity = await rpc()
+    for (let count = 4; count <= 64; count += 4) {
+      const host = count <= 32 ? alpha : beta
+      batches.push(Promise.allSettled(Array.from({ length: 4 }, () => rpc(host))))
+      await until(() => holds.size === count)
+    }
+    const capacity = await rpc(alpha)
     assert.equal(capacity.status, 503)
     assert.equal(JSON.parse(capacity.body).error, 'HOST_BUSY')
-  } finally { for (const response of holds) response.end('{}'); await waiting }
-  client.stop()
-  await until(() => f.broker.stats().every(row => !row.online))
+  } finally {
+    for (const response of holds) response.end('{}')
+    results = await Promise.all(batches)
+  }
+  for (const result of results.flat()) {
+    assert.equal(result.status, 'fulfilled')
+    assert.equal(result.value.status, 200)
+  }
+  alpha.client.stop()
+  await until(() => f.broker.stats().some(row => row.grantId === alpha.issued.grant.id && !row.online))
   assert.equal((await tenant('/health')).status, 503)
   const { alerts, diagnostics } = JSON.parse((await readAdmin(admin)).body)
   assert.deepEqual(Object.fromEntries(diagnostics.failures.map(({ code, source, total }) => [code, [source, total]])), {
@@ -1136,8 +1421,58 @@ test('sponsor diagnostics distinguish relayed 503, broker capacity, client rejec
   assert.deepEqual(alerts.map(({ code, source, count }) => [code, source, count]), [['UPSTREAM_HTTP_503', 'host', 2]])
   assert.deepEqual(alerts, report)
   assert.doesNotMatch(JSON.stringify({ alerts, diagnostics }), /host-private-error-detail|\/fs\/list|private-gateway-token|alpha\.relay\.test/)
+  for (let i = 0; i < 5; i++) {
+    alertClock += 60_000
+    assert.equal((await tenant('/health')).status, 503)
+  }
+  assert.equal(report.length, 2)
+  assert.equal(report[1].grantId, alpha.issued.grant.id)
+  const response = await request(f.port, 'localhost', '/sponsor/api/operations', { token: operationsToken })
+  assert.equal(response.status, 200)
+  assert.deepEqual(JSON.parse(response.body).alerts[0], {
+    event: 'SPONSOR_RELAY_HOST_OFFLINE', at: report[1].at, code: 'HOST_CONTROL_DISCONNECTED',
+    count: 6, source: 'unknown', durationSeconds: 300
+  })
+  alpha.client.start()
+  await until(() => f.broker.stats().some(row => row.grantId === alpha.issued.grant.id && row.online))
+  alpha.client.stop()
+  await until(() => f.broker.stats().some(row => row.grantId === alpha.issued.grant.id && !row.online))
+  for (let i = 0; i <= 5; i++) {
+    alertClock += 60_000
+    assert.equal((await tenant('/health')).status, 503)
+  }
+  assert.equal(report.length, 3)
+  assert.equal(report[2].event, 'SPONSOR_RELAY_HOST_OFFLINE')
   assert.equal((await readAdmin('wrong')).status, 401)
   assert.equal(JSON.parse((await request(f.port, 'localhost', '/sponsor/api/config')).body).diagnostics, undefined)
+})
+
+test('sponsor buffered bytes are bounded across requests and images and freed when uploads abort', async t => {
+  const f = await fixture(t, 1, { basicHost: 'alpha' }), [host] = f.hosts
+  const uploads = []
+  let started = 0
+  const route = '/api/session.prompt?held=1'
+  f.broker.front.prependListener('request', req => { if (req.url === route) started++ })
+  try {
+    for (let count = 0; count < 6; count++) {
+      const req = https.request({ host: '127.0.0.1', port: f.port, ca: cert, path: route, method: 'POST', agent: false,
+        headers: { host: host.domain, authorization: 'Bearer ' + host.token, 'content-length': 16 * 1024 * 1024 } })
+      req.on('error', () => {})
+      req.flushHeaders()
+      uploads.push(req)
+    }
+    await until(() => started === uploads.length)
+    const rpc = () => request(f.port, host.domain, '/api/session.prompt', { method: 'POST', token: host.token, agent: false,
+      data: JSON.stringify({ type: 'client-request', method: 'session.prompt', payload: {} }) })
+    const blocked = await rpc()
+    assert.equal(blocked.status, 503)
+    assert.equal(JSON.parse(blocked.body).error, 'HOST_BUSY')
+    assert.ok(!host.received.includes('/api/session.prompt'))
+    const image = await request(f.port, host.domain, '/fs/file?path=image.png', { token: host.token, agent: false })
+    assert.equal(image.status, 503)
+    uploads[0].destroy()
+    await until(async () => (await rpc()).status === 200)
+  } finally { for (const req of uploads) req.destroy() }
 })
 
 test('sponsor diagnoses incorrect outer transport without inspecting the encrypted tunnel', async t => {
@@ -1151,15 +1486,15 @@ test('sponsor diagnoses incorrect outer transport without inspecting the encrypt
   assert.deepEqual(diagnostics.failures.map(({ code, source, total }) => [code, source, total]), [['E2EE_TRANSPORT_REQUIRED', 'client', 1]])
 })
 
-// Host-side work-channel pool: the Android pre-handshake pool takes up to four ready
-// channels, so the host must park more than the old fixed four. The broker parks at most eight.
-test('RelayClient parks six work channels by default and honours DSH_REMOTE_RELAY_POOL', () => {
+// Host-side work-channel pool: the Android pre-handshake pool keeps four ready channels warm,
+// so the host parks four by default while the broker accepts up to eight.
+test('RelayClient parks four work channels by default and honours DSH_REMOTE_RELAY_POOL', () => {
   const pair = keys()
   const config = { grantId: 'a'.repeat(16), privateKey: pair.privateKey, tunnelHost: '127.0.0.1', tunnelPort: 443, expiresAt: Date.now() + 60000, gateway: 'http://127.0.0.1:8787', ca: cert }
   const previous = process.env.DSH_REMOTE_RELAY_POOL
   try {
     delete process.env.DSH_REMOTE_RELAY_POOL
-    assert.equal(new RelayClient(config).poolSize, 6, 'default pool is six')
+    assert.equal(new RelayClient(config).poolSize, 4, 'default pool is four')
     process.env.DSH_REMOTE_RELAY_POOL = '3'
     assert.equal(new RelayClient(config).poolSize, 3, 'environment overrides the default')
     assert.equal(new RelayClient({ ...config, poolSize: 2 }).poolSize, 2, 'explicit poolSize wins over the environment')
@@ -1168,7 +1503,7 @@ test('RelayClient parks six work channels by default and honours DSH_REMOTE_RELA
     process.env.DSH_REMOTE_RELAY_POOL = '0'
     assert.equal(new RelayClient(config).poolSize, 1, 'values below one clamp to one')
     process.env.DSH_REMOTE_RELAY_POOL = 'abc'
-    assert.equal(new RelayClient(config).poolSize, 6, 'malformed values fall back to six')
+    assert.equal(new RelayClient(config).poolSize, 4, 'malformed values fall back to four')
   } finally {
     if (previous === undefined) delete process.env.DSH_REMOTE_RELAY_POOL
     else process.env.DSH_REMOTE_RELAY_POOL = previous

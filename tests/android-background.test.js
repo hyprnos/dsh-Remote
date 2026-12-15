@@ -13,20 +13,62 @@ test('native receiver restores enabled settings at foreground entry and hands of
  assert.match(activity,/public void onStart\(\)[\s\S]*?RemotePollService.restoreIfEnabled/)
  assert.match(activity,/public void onPause\(\)[\s\S]*?RemotePollService.restoreIfEnabled[\s\S]*?super.onPause/)
  assert.match(service,/getBoolean\(KEY_LOGIN_EXPIRED, false\)/);assert.match(service,/onTimeout\(int startId, int foregroundServiceType\)/)
- assert.match(service,/if \(stopped \|\| !prefs.getBoolean\(KEY_ENABLED/)
+ assert.match(service,/if \(stopped \|\| pollGeneration != generation \|\| !prefs\.getBoolean\(KEY_ENABLED/)
+ assert.match(service,/pending=1/, 'incremental polls request the narrow pending replay')
+})
+
+test('overlapping Android foreground events request exactly one recovery and preserve poll cursors', () => {
+  const document = { hidden: false }, timers = new Map()
+  const state = { token: 'fixture', pollSeq: { mux: 7, host: 13, muxEpoch: 'previous' } }
+  let resumptions = 0, suspensions = 0, historyReads = 0, opens = 0, nextId = 0
+  const realtime = { suspend() { suspensions++ }, resume() { resumptions++ } }
+  const c = vm.createContext({
+    document, state, navigator: { onLine: true }, Date,
+    realtimeWasHidden: false, recoveryPending: null, lastRealtimeRecovery: 0, realtimeStreams: realtime,
+    connectionHealthMonitor: null, wsTicketPromise: Promise.resolve(), wsTicketConnection: {},
+    getRealtimeStreams: () => realtime, openStreams: () => { opens++ }, updateConn() {},
+    recoverSessionHistory: () => { historyReads++ },
+    setTimeout(fn) { const id = ++nextId; timers.set(id, fn); return id },
+    clearTimeout(id) { timers.delete(id) }
+  })
+  const start = source.indexOf('function markRealtimeBackgrounded()')
+  vm.runInContext(source.slice(start, source.indexOf("window.addEventListener('offline'", start)), c)
+  document.hidden = true
+  c.markRealtimeBackgrounded()
+  c.markRealtimeBackgrounded()
+  c.recoverRealtime()
+  assert.equal(suspensions, 1)
+  assert.equal(timers.size, 0)
+  document.hidden = false
+  c.recoverRealtime()
+  c.recoverRealtime()
+  assert.equal(timers.size, 1)
+  timers.get(1)()
+  c.recoverRealtime()
+  assert.equal(nextId, 1)
+  assert.equal(resumptions, 1)
+  assert.equal(opens, 1)
+  assert.equal(historyReads, 1)
+  assert.equal(c.wsTicketPromise, null)
+  assert.deepEqual(state.pollSeq, { mux: 7, host: 13, muxEpoch: 'previous' })
+  assert.match(source, /if \(isActive\) onResume\(\)/)
+  assert.match(source, /window.addEventListener\('pageshow', onResume\)/)
 })
 
 test('foreground fallback polling resolves a delivered batch before its baseline and requests',async()=>{
  const calls=[],frame=(type,id)=>({rpcId:id,payload:{type,approvalId:id,sessionId:'S'}})
  const baseline=frame('approval/requested','closed'),requested=frame('approval/requested','closed'),resolved=frame('approval/resolved','closed')
  const bridge={handlePendingEvent:(_base,_token,json,enabled)=>calls.push({frame:JSON.parse(json),enabled})}
- const c=vm.createContext({state:{streamMode:'poll',token:'fixture',pollSeq:{mux:10}},CAP:null,AbortSignal,
-  window:{NativeBackground:bridge},captureConnection:()=>({valid:()=>true}),clientIdHeaders:()=>({}),apiUrl:value=>value,bgBase:()=> 'http://fixture',
+ const states=[]
+ const c=vm.createContext({state:{streamMode:'poll',token:'fixture',pollSeq:{mux:10}},CAP:null,AbortSignal,URLSearchParams,
+  window:{NativeBackground:bridge,DshNetwork:require('../public/network.js')},captureConnection:()=>({valid:()=>true}), connectionHeaders:()=>({}),eventPollUrl:()=>'/api/events.poll',bgBase:()=> 'http://fixture',
+  getRealtimeStreams:()=>({isPolling:()=>true,pollResult:(_kind,ready)=>states.push(ready)}),getConnectionMonitor:()=>({observeAuth(){}}),
   fetch:async()=>({ok:true,status:200,json:async()=>({latestSeq:13,baseline:[baseline],events:[{seq:5,event:frame('approval/resolved','old')},{seq:11,event:requested},{seq:12,event:resolved},{seq:13,event:frame('approval/requested','open')}]})}),
-  onMuxFrame:value=>bridge.handlePendingEvent('http://fixture','fixture',JSON.stringify(value),true),onHostFrame(){},renderPending(){},scheduleRefresh(){}})
- const start=source.indexOf('async function pollKind('),end=source.indexOf('\nfunction tryRestoreWs(',start)
+  onMuxFrame:value=>bridge.handlePendingEvent('http://fixture','fixture',JSON.stringify(value),true),onHostFrame(){},renderPending(){},scheduleRefresh(){},updateConn(){}})
+ const start=source.indexOf('async function pollKind('),end=source.indexOf('\n}',start)+2
  vm.runInContext(source.slice(start,end),c);await c.pollKind('mux')
  assert.equal(calls[0].frame.payload.type,'approval/resolved');assert.equal(calls[0].frame.payload.approvalId,'closed');assert.equal(calls[0].enabled,false)
  assert.equal(calls.some(value=>value.frame.payload.approvalId==='old'),false,'ignore resolutions below the active cursor')
  assert.equal(calls[1].frame.payload.type,'approval/requested');assert.equal(c.state.pollSeq.mux,13)
+ assert.deepEqual(states,[true])
 })

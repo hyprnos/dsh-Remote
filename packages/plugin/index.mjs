@@ -20,7 +20,7 @@ import { readApprovalSummary } from './approval-summary.mjs'
 import { readTeamInsights } from './teams.mjs'
 import { readTaskBoard } from './task-board.mjs'
 import { readPeakReminders } from './peak-reminders.mjs'
-import { serveSessionFile } from './session-file.mjs'
+import { serveSessionFile, watchSessionFiles } from './session-file.mjs'
 import { createSkillsAdapter } from './skills.mjs'
 import { registerDoctorSkill } from './doctor-skill.mjs'
 import { readDoctorTarget, watchDoctorWorkspaces } from './doctor-target.mjs'
@@ -98,7 +98,7 @@ try {
 
 // DSH 实际监听地址由 apply 时从 webServer 服务读取
 let dshListen = { host: '127.0.0.1', port: 3080 }
-let dshConnection = null
+let dshHostContext = null
 
 // 监听通配地址不是连接目标；保留地址族，避免 IPv6-only 服务退回 IPv4。
 export function upstreamUrlForListener({ host, port }) {
@@ -110,14 +110,34 @@ export function upstreamUrlForListener({ host, port }) {
 
 /** Desktop hands a fixed local browser landing to the host's own auth flow. */
 export function browserLaunchUrl(ctx) {
-  if (typeof ctx.connection?.authenticatedUrl !== 'function') return null
   const base = new URL(upstreamUrlForListener(ctx.webServer))
   if (ctx.webServer.protocol === 'https:') base.protocol = 'https:'
   if (!['127.0.0.1', '[::1]'].includes(base.hostname)) return null
-  const url = new URL(ctx.connection.authenticatedUrl(base.href))
-  if (url.origin !== base.origin || url.pathname !== '/' || url.username || url.password) return null
+  const url = authenticatedDshEntry(ctx, base.href)
+  if (!url) return null
   url.hash = 'dsh-remote-connect'
   return url.href
+}
+
+function authenticatedDshEntry(ctx, baseUrl) {
+  const base = new URL(baseUrl)
+  const sameListener = value => {
+    try {
+      const url = new URL(value)
+      if (url.origin === base.origin && url.pathname === '/' && !url.username && !url.password) return url
+    } catch {}
+    return null
+  }
+  if (typeof ctx.connection?.authenticatedUrl === 'function') {
+    return sameListener(ctx.connection.authenticatedUrl(baseUrl))
+  }
+  const entries = []
+  ctx.emit?.(ctx.webServer, 'webserver/entry-url', base.href, entries)
+  for (const entry of entries) {
+    const url = sameListener(entry?.url)
+    if (url?.searchParams.get('token')) return url
+  }
+  return null
 }
 
 function dshUpstreamCookieFile() {
@@ -125,32 +145,35 @@ function dshUpstreamCookieFile() {
 }
 
 /**
- * DSH 0.1.2-alpha.1 起，Host RPC 与 WebSocket 都要求浏览器会话 Cookie。
- * 新版 connection 服务可把仅进程内可见的启动令牌兑换为 Cookie；旧版没有
- * authenticatedUrl，直接跳过即可。文件只让同一用户的独立网关读取。
+ * Exchange the Host's signed entry for the standalone gateway's upstream cookie.
+ * DSH publishes the entry through the webserver event on newer hosts.
  */
-async function refreshDshUpstreamCookie() {
-  if (typeof dshConnection?.authenticatedUrl !== 'function') return false
-  const upstream = upstreamUrlForListener(dshListen)
+export async function refreshDshUpstreamCookie(ctx = dshHostContext) {
+  if (!ctx) return false
   try {
-    const loginUrl = dshConnection.authenticatedUrl(upstream)
+    const loginUrl = authenticatedDshEntry(ctx, upstreamUrlForListener(ctx.webServer))
+    if (!loginUrl) return false
     const response = await fetch(loginUrl, {
       redirect: 'manual',
       signal: AbortSignal.timeout(2500),
     })
     const setCookie = response.headers.get('set-cookie') || ''
+    void response.body?.cancel().catch(() => {})
     const cookie = setCookie.split(';', 1)[0].trim()
     if (response.status !== 303 || !cookie.includes('=') || cookie.length > 4096 || /[\0\r\n]/.test(cookie)) {
       throw new Error(`认证交换返回 HTTP ${response.status}`)
     }
     const file = dshUpstreamCookieFile()
     mkdirSync(dirname(file), { recursive: true })
-    writeFileSync(file, cookie + '\n', { mode: 0o600 })
-    chmodSync(file, 0o600)
+    const temporary = file + '.' + randomUUID() + '.tmp'
+    try {
+      writeFileSync(temporary, cookie + '\n', { mode: 0o600, flag: 'wx' })
+      chmodSync(temporary, 0o600)
+      renameSync(temporary, file)
+    } finally { rmSync(temporary, { force: true }) }
     return true
-  } catch (e) {
-    // 禁止记录带启动令牌的 URL 或 Cookie，只保留不含凭据的错误摘要。
-    logGateway('刷新 DSH 上游认证失败: ' + (e?.message || String(e)))
+  } catch {
+    logGateway('刷新 DSH 上游认证失败')
     return false
   }
 }
@@ -304,13 +327,6 @@ function portInUse(port) {
 }
 
 let gatewayHealthJob = null
-/** Probe a loopback DSH origin with a short timeout; any non-5xx answer proves the listener is up. */
-async function upstreamReachable(url) {
-  try {
-    const res = await fetch(String(url).replace(/\/+$/, '') + '/', { signal: AbortSignal.timeout(2500), redirect: 'manual' })
-    return res.status < 500
-  } catch { return false }
-}
 async function gatewayRunning() {
   const base = gatewayBase()
   if (gatewayHealthJob?.base === base) return gatewayHealthJob.promise
@@ -817,8 +833,9 @@ function gatewayRuntimeStateFor(plan, candidate) {
 /** 启动随插件分发的 gateway.cjs; 已运行则直接返回。 */
 const GATEWAY_AUTH_HINT = '网关正在运行，但管理认证不可用。请检查 TOKEN_FILE、TOKEN / DSH_REMOTE_TOKEN 与文件权限；若旧网关无法恢复令牌，请在主机上确认进程归属后手动重启网关，再刷新此页。'
 
-async function startGateway() {
+async function startGateway({ authAttempted = false } = {}) {
   const upstream = upstreamUrlForListener(dshListen)
+  if (!authAttempted) await refreshDshUpstreamCookie()
   const health = await gatewayRunning()
   if (health.running) {
     const auth = await proxyGateway('/admin/api/state', 'GET', '')
@@ -987,7 +1004,7 @@ function ensureGateway() {
       await refreshDshUpstreamCookie()
       const health = await gatewayRunning()
       if (!health.running) {
-        const out = await startGateway()
+        const out = await startGateway({ authAttempted: true })
         return !!out.running
       }
       const upstream = upstreamUrlForListener(dshListen)
@@ -1010,13 +1027,16 @@ function ensureGateway() {
         // upstream in place, which keeps the relay control channel and public path up;
         // only a version/runtime change still needs a gateway restart.
         if (upstreamChanged && oldUpstream && !versionMismatch && !runtimeMismatch) {
-          const reachable = await upstreamReachable(upstream)
-          const swapped = reachable ? await proxyGateway('/admin/api/upstream', 'POST', JSON.stringify({ url: upstream })) : null
+          const swapped = await proxyGateway('/admin/api/upstream', 'POST', JSON.stringify({ url: upstream }))
           if (swapped?.status === 200 && swapped.json?.ok === true) {
             logGateway(`上游已热切换: ${oldUpstream} -> ${upstream}`)
             return true
           }
-          logGateway(`上游热切换未生效(${reachable ? swapped?.json?.error || swapped?.status || 'unknown' : '上游暂不可达'}), 回退重启网关`)
+          if (![400, 404, 405, 501].includes(swapped?.status)) {
+            logGateway(`上游热切换未确认 (HTTP ${swapped?.status || '无响应'})，保留当前网关`)
+            return false
+          }
+          logGateway(`当前网关不支持该上游地址 (HTTP ${swapped.status})，回退重启网关`)
         }
         if (!await killGateway(health)) {
           logGateway('拒绝自动重启: 无法通过认证关闭旧网关，请检查令牌或端口占用')
@@ -1026,12 +1046,14 @@ function ensureGateway() {
           if (!(await gatewayRunning()).running) break
           await sleep(200)
         }
-        const out = await startGateway()
+        const out = await startGateway({ authAttempted: true })
         return !!out.running
       }
       return true
     } finally {
-      setTimeout(() => { ensurePromise = null }, 4000)
+      const finished = ensurePromise
+      const cooldown = setTimeout(() => { if (ensurePromise === finished) ensurePromise = null }, 4000)
+      cooldown?.unref?.()
     }
   })()
   return ensurePromise
@@ -1232,23 +1254,28 @@ export function hostDescription(ctx, runtime = process) {
   return { version: dshVersion, cwd: runtime.cwd(), attachedSessions, home: homedir(), canOpenPath: false, metadataOnly: true }
 }
 
+function serveBrowserLaunch(req, res, ctx, peer) {
+  res.setHeader('cache-control', 'no-store')
+  res.setHeader('referrer-policy', 'no-referrer')
+  if (req.method !== 'POST') return sendJson(res, 405, { ok: false, code: 'method-not-allowed' })
+  if (req.headers['x-dsh-remote-client'] !== 'entry') return sendJson(res, 403, { ok: false, code: 'explicit-entry-required' })
+  if ([...new URL(req.url, 'http://x').searchParams].length) return sendJson(res, 400, { ok: false, code: 'invalid-query' })
+  // Prefix routes need explicit Host authentication before returning a login URL.
+  const connection = ctx.connection
+  if (typeof connection?.authorizeIndex === 'function') {
+    if (!connection.authorizeIndex(req, res)) return
+  } else if (peer?.principal?.kind !== 'owner') {
+    return sendJson(res, peer ? 403 : 503, { ok: false, code: 'browser-auth-unavailable' })
+  }
+  // The configured listener is the only valid destination.
+  let url
+  try { url = browserLaunchUrl(ctx) } catch {}
+  return sendJson(res, url ? 200 : 503, url ? { ok: true, url } : { ok: false, code: 'browser-auth-unavailable' })
+}
+
 async function serveStatic(req, res, ctx) {
   const pathname = new URL(req.url ?? '/', 'http://x').pathname
-  if (pathname === `${MOUNT}/admin/api/browser-launch`) {
-    res.setHeader('cache-control', 'no-store')
-    res.setHeader('referrer-policy', 'no-referrer')
-    if (req.method !== 'POST') return sendJson(res, 405, { ok: false, code: 'method-not-allowed' })
-    if (req.headers['x-dsh-remote-client'] !== 'entry') return sendJson(res, 403, { ok: false, code: 'explicit-entry-required' })
-    if ([...new URL(req.url, 'http://x').searchParams].length) return sendJson(res, 400, { ok: false, code: 'invalid-query' })
-    // Prefix routes are not automatically authenticated by DSH. Require its
-    // signed browser cookie before minting a browser launch URL.
-    if (typeof ctx.connection?.authorizeIndex !== 'function') return sendJson(res, 503, { ok: false, code: 'browser-auth-unavailable' })
-    if (!ctx.connection.authorizeIndex(req, res)) return
-    // Never accept a destination/Host header or expose a Remote gateway token.
-    let url
-    try { url = browserLaunchUrl(ctx) } catch (_) {}
-    return sendJson(res, url ? 200 : 503, url ? { ok: true, url } : { ok: false, code: 'browser-auth-unavailable' })
-  }
+  if (pathname === `${MOUNT}/admin/api/browser-launch`) return serveBrowserLaunch(req, res, ctx)
   if (pathname === `${MOUNT}/api/doctor/target` || pathname === `${MOUNT}/admin/api/doctor-target`) {
     res.setHeader('cache-control','no-store')
     if(pathname===`${MOUNT}/api/doctor/target` && !remoteCommandAuthorized(req))return sendJson(res,401,{ok:false,code:'unauthorized'})
@@ -1784,8 +1811,8 @@ export function saveDshLaunchConfig(ctx) {
 
 export function apply(ctx) {
   pluginCenters.set(ctx, createPluginCenter(ctx))
-  dshListen = { host: ctx.webServer.host, port: ctx.webServer.port }
-  dshConnection = ctx.connection
+  dshListen = ctx.webServer
+  dshHostContext = ctx
   saveDshLaunchConfig(ctx)
   // Optional on older DSH: register the packaged read-only doctor skill when
   // the host exposes a skill registry. Failure never blocks the plugin.
@@ -1795,6 +1822,13 @@ export function apply(ctx) {
   try { registerWhisperProvider(ctx) } catch (error) { logGateway('无法登记本地 Whisper 语音 provider: ' + error.message) }
   registerFileDeliveryTools(ctx, { gatewayBase, gatewayToken })
   watchDoctorWorkspaces(ctx)
+  watchSessionFiles(ctx)
+  if (typeof ctx.connection?.admit === 'function' && typeof ctx.connection.authorizeIndex !== 'function') {
+    ctx.effect(() => ctx.webServer.register({
+      kind: 'exact', path: `${MOUNT}/admin/api/browser-launch`, auth: 'required',
+      handler: (req, res, peer) => serveBrowserLaunch(req, res, ctx, peer),
+    }), 'dsh-remote: authenticated browser launch')
+  }
   ctx.effect(() => ctx.webServer.register({
     kind: 'prefix',
     path: MOUNT,
@@ -1813,8 +1847,31 @@ export function apply(ctx) {
   void ensureGateway()
   // apply 可能早于 Web 监听完成；延迟再交换一次新版 DSH 的会话 Cookie。
   ctx.effect(() => {
-    const timer = setTimeout(() => { void ensureGateway() }, 5000)
+    let active = true
+    const timer = setTimeout(() => {
+      const previous = ensurePromise
+      void Promise.resolve(previous).catch(() => {}).then(() => {
+        if (!active || dshHostContext !== ctx) return
+        if (ensurePromise === previous) ensurePromise = null
+        return ensureGateway()
+      }).catch(() => {})
+    }, 5000)
     timer.unref?.()
-    return () => clearTimeout(timer)
+    return () => { active = false; clearTimeout(timer) }
   }, 'dsh-remote: refresh upstream authentication')
+  // 手机端没有可打开的插件页。周期看守只补"网关不在了"这一种情况，不重复做
+  // 版本/解释器迁移：那种判断一旦不收敛会变成每分钟一次的自动重启。
+  ctx.effect(() => {
+    const timer = setInterval(() => {
+      void (async () => {
+        try {
+          if (!gatewayAutostart()) return
+          const health = await gatewayRunning()
+          if (!health.running) await ensureGateway()
+        } catch {}
+      })()
+    }, 60_000)
+    timer.unref?.()
+    return () => clearInterval(timer)
+  }, 'dsh-remote: gateway watchdog')
 }

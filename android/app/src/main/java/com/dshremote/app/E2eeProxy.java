@@ -53,6 +53,8 @@ final class E2eeProxy implements Closeable {
   private final boolean encrypted;
   private final Thread pooler;
   private volatile boolean closed;
+  private volatile boolean pairingRejected;
+  private volatile long retryBackoffMs = REFILL_RETRY_MS;
   private volatile long lastRequestAt;
   private volatile long activeUntil;
   private volatile long warmUntil;
@@ -94,11 +96,13 @@ final class E2eeProxy implements Closeable {
   int diagnosticSlotLimit() { return SLOTS; }
   int diagnosticSlotsUsed() { return SLOTS - slots.availablePermits(); }
   boolean diagnosticListenerOpen() { return !closed && !listener.isClosed(); }
+  boolean diagnosticPairingRejected() { return pairingRejected; }
   boolean usesEncryption() { return encrypted; }
 
   /** Keep a small stock of handshaken channels. Channels that idle past the host's header deadline are dropped. */
   private void poolLoop() {
     while (!closed) {
+      if (pairingRejected) { sleep(REFILL_IDLE_MS); continue; }
       long now = System.currentTimeMillis();
       List<E2eeTls.Transport> stale = new ArrayList<>();
       int want;
@@ -115,8 +119,23 @@ final class E2eeProxy implements Closeable {
       closeAll(stale);
       if (want <= 0) { sleep(REFILL_IDLE_MS); continue; }
       E2eeTls.Transport channel;
-      try { channel = E2eeTls.open(relay, route, certificate, pin, encrypted); }
-      catch (Exception error) { sleep(REFILL_RETRY_MS); continue; }
+      try {
+        channel = E2eeTls.open(relay, route, certificate, pin, encrypted);
+        retryBackoffMs = REFILL_RETRY_MS;
+      }
+      catch (E2eeTls.RelayRejected rejected) {
+        // 403 means the pairing or transport is invalid: stop refilling until the app
+        // rebuilds the proxy. 503/429 stay retryable with the broker's backoff hint.
+        if (rejected.status == 403) pairingRejected = true;
+        else retryBackoffMs = Math.min(60000, Math.max(1000, rejected.retryAfterMs > 0 ? rejected.retryAfterMs : retryBackoffMs * 2));
+        sleep(pairingRejected ? REFILL_IDLE_MS : retryBackoffMs);
+        continue;
+      }
+      catch (Exception error) {
+        retryBackoffMs = Math.min(60000, retryBackoffMs * 2);
+        sleep(retryBackoffMs);
+        continue;
+      }
       synchronized (readyLock) {
         if (closed) { closeQuietly(channel); break; }
         ready.addLast(new Ready(channel, System.currentTimeMillis()));
@@ -186,9 +205,16 @@ final class E2eeProxy implements Closeable {
     closeQuietly(socket);
   }
 
+  private static boolean fileTraffic(String method, String requestTarget) {
+    int query = requestTarget.indexOf('?');
+    String path = query < 0 ? requestTarget : requestTarget.substring(0, query);
+    return "POST".equals(method) && "/fs/upload".equals(path);
+  }
+
   private void tunnel(Socket local, E2eeHttpDiagnostics.Trace trace) {
     E2eeTls.Transport channel = null;
     boolean forwarded = false;
+    String quotaCors = "";
     String failureStage = "header-read-failed";
     try {
       local.setSoTimeout(120000); local.setTcpNoDelay(true);
@@ -207,14 +233,22 @@ final class E2eeProxy implements Closeable {
         if (line.isEmpty()) continue;
         int colon = line.indexOf(':');
         if (colon < 1 || Character.isWhitespace(line.charAt(0))) throw new IOException("INVALID_HTTP_HEADER");
-        if (!line.substring(0, colon).equalsIgnoreCase("x-dsh-relay-device")) request.append(line).append("\r\n");
+        String field = line.substring(0, colon);
+        if (field.equalsIgnoreCase("origin")) {
+          String origin = line.substring(colon + 1).trim();
+          if ("https://localhost".equals(origin) || "http://localhost".equals(origin)) {
+            quotaCors = "Access-Control-Allow-Origin: " + origin + "\r\nVary: Origin\r\n";
+          }
+        }
+        if (!field.equalsIgnoreCase("x-dsh-relay-device")) request.append(line).append("\r\n");
       }
       if (!deviceHeader.isEmpty()) request.append("X-DSH-Relay-Device: ").append(deviceHeader).append("\r\n");
       request.append("\r\n");
       failureStage = "connect-failed";
       if (trace != null) trace.advance("opening-channel");
-      channel = takeReady();
-      if (channel == null) channel = E2eeTls.open(relay, route, certificate, pin, encrypted);
+      boolean file = fileTraffic(first[0], first[1].substring(prefix.length()));
+      if (!file) channel = takeReady();
+      if (channel == null) channel = E2eeTls.open(relay, route, certificate, pin, encrypted, file);
       if (closed) throw new IOException("E2EE_PROXY_CLOSED");
       sockets.add(channel); final E2eeTls.Transport connected = channel;
       // Open the authenticated inner stream before forwarding any HTTP header.
@@ -259,8 +293,16 @@ final class E2eeProxy implements Closeable {
       }
       int localStatus = 0;
       if (!forwarded) try {
-        local.getOutputStream().write("HTTP/1.1 503 E2EE Connection Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
-        localStatus = 503;
+        if (error instanceof E2eeTls.RelayRejected && "FILE_QUOTA_EXCEEDED".equals(error.getMessage())) {
+          String body = "{\"error\":\"FILE_QUOTA_EXCEEDED\"}";
+          String response = "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n"
+              + quotaCors + "Content-Length: " + body.length() + "\r\nConnection: close\r\n\r\n" + body;
+          local.getOutputStream().write(response.getBytes(StandardCharsets.US_ASCII));
+          localStatus = 429;
+        } else {
+          local.getOutputStream().write("HTTP/1.1 503 E2EE Connection Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+          localStatus = 503;
+        }
       } catch (IOException ignored) {}
       if (trace != null) trace.fail(failureStage, localStatus);
     } finally {

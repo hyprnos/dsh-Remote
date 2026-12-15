@@ -1,7 +1,6 @@
 package com.dshremote.app;
 
 import android.content.Context;
-import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 import android.webkit.WebResourceError;
@@ -12,6 +11,8 @@ import android.webkit.WebViewClient;
 
 import java.util.Arrays;
 import java.util.List;
+import org.json.JSONException;
+import org.json.JSONObject;
 
 final class CloudRelayRegistration {
   private static final String PROBE_URL = CloudRelayActivity.PORTAL_BASE + "?app=probe";
@@ -19,41 +20,110 @@ final class CloudRelayRegistration {
   private static final String READ_STATUS = """
       (() => {
         window.dshRegistrationProbe = 'loading';
-        (async () => {
+        const valid = value => typeof value?.id === 'string' && /^R[A-F0-9]{16}$/.test(value.id)
+          && typeof value.token === 'string' && /^[A-Za-z0-9_-]{43}$/.test(value.token);
+        async function read(record) {
           try {
-            const raw = localStorage.getItem('dsh-relay-sponsor-application-v1');
-            if (raw === null) return 'none';
-            const record = JSON.parse(raw);
-            if (typeof record?.id !== 'string' || !/^R[A-F0-9]{16}$/.test(record.id)
-                || typeof record.token !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(record.token)) return 'unavailable';
-            const result = await fetch('/sponsor/api/applications/' + record.id, {
+            const response = await fetch('/sponsor/api/applications/' + record.id, {
               headers: {authorization: 'Bearer ' + record.token}, credentials: 'omit', cache: 'no-store', redirect: 'error'
             });
-            if (!result.ok) return 'unavailable';
-            const status = await result.json();
-            if (status.id !== record.id) return 'unavailable';
-            if (status.renewable === true) return 'renewable';
-            return ['draft', 'submitted', 'approved', 'expired', 'rejected', 'revoked'].includes(status.status) ? status.status : 'unavailable';
-          } catch { return 'unavailable'; }
-        })().then(state => { window.dshRegistrationProbe = state; });
+            if (!response.ok) return null;
+            const result = await response.json();
+            return result?.id === record.id ? result : null;
+          } catch { return null; }
+        }
+        async function activation(record, order) {
+          const ticket = window.dshRegistrationTicket;
+          if (!/^[a-f0-9]{32}$/.test(ticket || '') || ticket !== record.automaticTicket || order?.status !== 'approved') return null;
+          const key = 'dsh-relay-sponsor-auto-file-v1';
+          let cached;
+          try { cached = JSON.parse(localStorage.getItem(key)); } catch {}
+          if (cached?.ticket === ticket) return cached.file?.expiresAt > Date.now() ? cached.file : null;
+          try {
+            const response = await fetch('/sponsor/api/applications/' + record.id + '/activation', {
+              method: 'POST', headers: {authorization: 'Bearer ' + record.token, 'content-type': 'application/json'},
+              body: '{}', credentials: 'omit', cache: 'no-store', redirect: 'error'
+            });
+            if (!response.ok) return null;
+            const file = await response.json();
+            localStorage.setItem(key, JSON.stringify({ticket, file}));
+            return file;
+          } catch { return null; }
+        }
+        const serviceExpiry = order => {
+          if (!order || order.order?.kind === 'packs') return 0;
+          const expiresAt = order.serviceExpiresAt ?? (order.status === 'approved' || order.renewable ? order.expiresAt : 0);
+          return Number.isSafeInteger(expiresAt) && expiresAt > 0 && expiresAt <= 8640000000000000 ? expiresAt : 0;
+        };
+        (async () => {
+          const raw = localStorage.getItem('dsh-relay-sponsor-application-v1');
+          if (raw === null) return {status: 'none', unread: -1};
+          const record = JSON.parse(raw);
+          if (!valid(record)) return {status: 'unavailable', unread: -1};
+          const parent = valid(record.parent) ? record.parent : null;
+          const inbox = valid(record.inbox) ? record.inbox : parent || record;
+          const reads = new Map();
+          const readOnce = item => {
+            const key = item.id + '.' + item.token;
+            if (!reads.has(key)) reads.set(key, read(item));
+            return reads.get(key);
+          };
+          const [order, messageThread, original] = await Promise.all([readOnce(record), readOnce(inbox), parent && readOnce(parent)]);
+          const pending = ['draft', 'submitted'].includes(order?.status);
+          const service = order && (serviceExpiry(order) || order.renewable ? order : original);
+          const state = pending ? order.status : service?.renewable === true ? 'renewable'
+            : serviceExpiry(service) > (service?.serverTime ?? Date.now()) ? 'approved' : order?.status;
+          const status = ['draft', 'submitted', 'approved', 'renewable', 'expired', 'rejected', 'revoked'].includes(state) ? state : 'unavailable';
+          const count = messageThread?.unreadMessages;
+          const auto = await activation(record, order);
+          const expiresAt = serviceExpiry(service);
+          const addon = !pending && !!(service?.orderOptions?.addPacks || service?.orderOptions?.addonPending);
+          return {status, unread: messageThread ? (Number.isSafeInteger(count) && count >= 0 ? Math.min(count, 50) : 0) : -1,
+            ...(expiresAt ? {expiresAt} : {}), ...(addon ? {addon: true} : {}),
+            ...(auto ? {activation: auto} : {})};
+        })().then(value => { window.dshRegistrationProbe = value; }, () => {
+          window.dshRegistrationProbe = {status: 'unavailable', unread: -1};
+        });
       })()
       """;
 
   private final Handler handler = new Handler(Looper.getMainLooper());
   private final Context context;
+  private final Runnable onResult;
   private WebView probe;
   private volatile String status = "idle";
+  private volatile int unreadMessages = -1;
+  private volatile long expiresAt;
+  private volatile boolean addonAvailable;
+  private record Activation(String ticket, String file) {}
+  private volatile Activation automaticActivation;
 
-  CloudRelayRegistration(Context context) { this.context = context; }
+  CloudRelayRegistration(Context context, Runnable onResult) {
+    this.context = context;
+    this.onResult = onResult;
+  }
 
   String status() { return status; }
+  int unreadMessages() { return unreadMessages; }
+  long expiresAt() { return expiresAt; }
+  boolean addonAvailable() { return addonAvailable; }
+  String activation(String ticket) {
+    Activation result = automaticActivation;
+    return result != null && result.ticket().equals(ticket) ? result.file() : null;
+  }
 
   void invalidate() {
     dispose();
     status = "idle";
+    unreadMessages = -1;
+    expiresAt = 0;
+    addonAvailable = false;
+    automaticActivation = null;
   }
 
-  void refresh() {
+  void refresh() { refresh(null); }
+
+  void refresh(String ticket) {
     if (probe != null) return;
     status = "loading";
     WebView view = new WebView(context);
@@ -74,7 +144,8 @@ final class CloudRelayRegistration {
         if (!PROBE_URL.equals(url) || !PROBE_URL.equals(web.getUrl())) { finish(web, "unavailable"); return; }
         started = true;
         web.getSettings().setJavaScriptEnabled(true);
-        web.evaluateJavascript(READ_STATUS, ignored -> poll(web));
+        String script = ticket == null ? READ_STATUS : "window.dshRegistrationTicket='" + ticket + "';\n" + READ_STATUS;
+        web.evaluateJavascript(script, ignored -> poll(web, ticket));
       }
 
       @Override public void onReceivedError(WebView web, WebResourceRequest request, WebResourceError error) {
@@ -89,23 +160,42 @@ final class CloudRelayRegistration {
     view.loadUrl(PROBE_URL);
   }
 
-  private void poll(WebView view) {
+  private void poll(WebView view, String ticket) {
     if (probe != view) return;
     if (!PROBE_URL.equals(view.getUrl())) { finish(view, "unavailable"); return; }
     view.evaluateJavascript("window.dshRegistrationProbe", json -> {
       if (probe != view) return;
-      if ("\"loading\"".equals(json)) handler.postDelayed(() -> poll(view), 300);
+      if ("\"loading\"".equals(json)) handler.postDelayed(() -> poll(view, ticket), 300);
       else {
-        String value = json != null && json.startsWith("\"") && json.endsWith("\"") ? json.substring(1, json.length() - 1) : "";
-        finish(view, RESULTS.contains(value) ? value : "unavailable");
+        if (json == null) { finish(view, "unavailable"); return; }
+        try {
+          JSONObject result = new JSONObject(json);
+          String state = result.optString("status");
+          int unread = result.optInt("unread", -1);
+          if (ticket != null && result.optJSONObject("activation") != null) {
+            String file = CloudRelayActivity.validateActivation(result.optJSONObject("activation").toString());
+            if (file != null) automaticActivation = new Activation(ticket, file);
+          }
+          long expiry = result.optLong("expiresAt", 0);
+          finish(view, RESULTS.contains(state) ? state : "unavailable", unread >= 0 && unread <= 50 ? unread : -1,
+              expiry > 0 && expiry <= 8640000000000000L ? expiry : 0, result.optBoolean("addon"));
+        } catch (JSONException error) { finish(view, "unavailable"); }
       }
     });
   }
 
   private void finish(WebView view, String result) {
+    finish(view, result, -1, 0, false);
+  }
+
+  private void finish(WebView view, String result, int unread, long expiry, boolean addon) {
     if (probe != view) return;
+    expiresAt = expiry;
+    addonAvailable = addon;
+    unreadMessages = unread;
     status = result;
     dispose();
+    onResult.run();
   }
 
   void dispose() {

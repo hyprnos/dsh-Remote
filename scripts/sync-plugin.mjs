@@ -12,11 +12,12 @@ import './embed-announcement-forms.mjs'
 import './embed-diagnostics.mjs'
 import './embed-lan.mjs'
 import './prepare-diagnostics-build.mjs'
+import { verifyWebAssets } from './verify-web-assets.mjs'
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)))
 const src = join(root, 'public')
 const dst = join(root, 'packages', 'plugin', 'public')
-const files = ['index.html', 'styles.css', 'theme-vars.css', 'history.js', 'link-check.js', 'app.js', 'i18n.js', 'theme.js', 'sha256.js', 'jsqr.min.js', 'md.js', 'transcribe-core.js', 'morphicons-init.js', 'motion.js', 'admin.html', 'admin.js', 'plugin.html', 'plugin.js', 'qrcode.min.js', 'manifest.webmanifest', 'icon.svg', 'plugin-icon.svg', 'donate.png', 'version.json', 'update.json', 'announcements.json']
+const files = ['index.html', 'styles.css', 'theme-vars.css', 'history.js', 'session-cache.js', 'e2ee-config.js', 'link-check.js', 'app.js', 'i18n.js', 'theme.js', 'sha256.js', 'jsqr.min.js', 'md.js', 'transcribe-core.js', 'morphicons-init.js', 'motion.js', 'admin.html', 'admin.js', 'plugin.html', 'plugin.js', 'qrcode.min.js', 'manifest.webmanifest', 'icon.svg', 'plugin-icon.svg', 'donate.png', 'version.json', 'update.json', 'announcements.json']
 files.push('workflow.js', 'workflow.css', 'operations.js', 'network.js', 'genui.js', 'genui.css', 'plugin-center.js', 'plugin-center.css', 'insights.js', 'insights.css', 'skills.js', 'skills.css', 'extensions.js', 'extensions.css', 'chat-files.js')
 files.push('relay-settings.js', 'relay-settings.css', 'subagents.js', 'subagents.css')
 files.push('sponsor-entry.js')
@@ -24,6 +25,7 @@ files.push('e2ee-transport.js')
 files.push('relay-autopair.js')
 files.push('relay-devices.js')
 files.push('activity.js', 'turn-results.js', 'announcement-forms.js', 'teams.js')
+files.push('reasoning-translation.js')
 files.push('chat-copy.js')
 files.push('task-board.js')
 files.push('image-preview.js', 'image-cache.js')
@@ -57,6 +59,7 @@ for (const name of await readdir(dst)) {
 }
 for (const name of files) await copyFile(join(src, name), join(dst, name))
 for (const name of dirs) await cp(join(src, name), join(dst, name), { recursive: true })
+await verifyWebAssets(src, dst)
 
 // 插件内自带网关: gateway.js(CJS) -> packages/plugin/gateway.cjs
 await copyFile(join(root, 'gateway.js'), join(root, 'packages', 'plugin', 'gateway.cjs'))
