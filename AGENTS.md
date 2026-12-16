@@ -11,6 +11,7 @@ DSH（DeepSeek Harness）手机远程控制台：DSH 插件（内置网关自启
 5. **gateway.js 改动必须同步**：`cp gateway.js packages/plugin/gateway.cjs`（或跑 `npm run sync-plugin`——它含自动复制），否则插件包运行旧代码
 6. **测试隔离铁律**：不碰真实 `~/.dsh-remote`；子进程测试用 HOME/USERPROFILE/`DSH_REMOTE_FS_ROOT` 指临时目录、清代理变量、固定 TOKEN、mkdtemp + rmSync + kill
 7. **宣传口径**：README 禁用"原生 App"字样；不提"唯一/首创"；不点名贬低竞品
+8. **个人 fork 工作流**：本仓库是个人 fork，主工作区在 `main`（`origin` 指向个人 fork），不要求本地 `dev`。修复/开发完成后自动提交并 `git push origin main`，无需再次确认；推送 fork 不等于发布，正式版本、标签与发布流程仍需明确授权
 
 ## 架构速览
 
