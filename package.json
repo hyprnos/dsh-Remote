@@ -1,7 +1,7 @@
 {
   "name": "dsh-remote",
-  "version": "0.9.3-rc.2",
-  "androidVersionCode": 8093,
+  "version": "0.9.3-rc.3",
+  "androidVersionCode": 8094,
   "private": true,
   "dsh": {
     "bundle": {
@@ -16,7 +16,7 @@
     }
   },
   "description": "DSH 移动远程控制台: DSH 插件(内置网关自启停) + 独立网关 + Android App 一体",
-  "updateNotes": "修复 DSH 0.3 下模型列表加载失败（HTTP 404）、无法选择模型的问题：网关改用 DSH 0.3 的 models/catalog 模型目录接口，同时继续兼容旧版 DSH 的 session/modelCatalog。其余内容同 0.9.3-rc.1：合并上游 0.9.3 稳定版，适配 DSH 0.2.3 与附件反馈，保留本分支语音输入、返回键与侧滑返回、原生直传上传、配置备份等特性。沿用专用发布证书，可从 0.8.35-rc.2 直接覆盖安装。",
+  "updateNotes": "修复聊天中 DSH 附件库的 Markdown 图片无法加载的问题：无扩展名的附件对象（~/.dsh/attachments/v1/objects/…）被网关当作 application/octet-stream 返回，客户端图片缓存拒绝导致一直显示“图片加载失败 · 点击重试”。网关现在按图片魔数返回正确的 image/*，客户端也能从 octet-stream 字节中识别图片，旧网关同样可加载。其余内容同 0.9.3-rc.2（DSH 0.3 模型目录适配、合并上游 0.9.3 稳定版等）。沿用专用发布证书，可从 0.9.3-rc.2 直接覆盖安装。",
   "bin": "gateway.js",
   "pkg": {
     "assets": [
