@@ -368,3 +368,35 @@ test('an identity switch during a file-image body read never paints or persists 
   await new Promise(setImmediate)
   assert.equal(button.dataset.chatImageLoaded,undefined);assert.equal(db.rows.size,0)
 })
+
+test('extensionless attachment objects served as octet-stream are sniffed before the image cache',async()=>{
+  const png=Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a,0,0,0,0])
+  const db=require('./fixtures/image-indexeddb.cjs')(),seen=[],h=fixture('zh',async()=>({
+    ok:true,status:200,headers:{get:key=>key==='content-type'?'application/octet-stream':null},
+    blob:async()=>new Blob([png],{type:'application/octet-stream'})
+  }))
+  persistent(h,db);h.window.URL.createObjectURL=blob=>{seen.push(blob);return 'blob:image'}
+  h.api.configure({capture:()=>({scope:'credential-hash',valid:()=>true}),resolvePath:()=>({url:'http://host/fs/file?path=objects%2F0d91'})})
+  const {button}=pathButton('/home/u/.dsh/attachments/v1/objects/0d/0d91fb1c448b91ede15656aa18109756e478a090c2cc7b2803fbf7c04c0e495b')
+  h.api.hydrate({querySelectorAll:()=>[button]})
+  await until(()=>button.dataset.chatImageLoaded==='1')
+  assert.equal(button.children[0].src,'blob:image')
+  assert.equal(seen.at(-1).type,'image/png')
+  assert.equal((await h.window.DshImageCache.stats()).count,1)
+})
+
+test('streamed octet-stream bodies sniff the image type from their first bytes',async()=>{
+  const bytes=new Uint8Array([0x52,0x49,0x46,0x46,0,0,0,0,0x57,0x45,0x42,0x50,0x56,0x50,0x38,0x20])
+  let sent=false,seen=null
+  const h=fixture('zh',async()=>({
+    ok:true,status:200,body:{getReader:()=>({read:async()=>sent?{done:true}:((sent=true),{done:false,value:bytes})})},
+    headers:{get:key=>key==='content-type'?'application/octet-stream':null}
+  }))
+  h.window.Blob=Blob;h.window.URL.createObjectURL=blob=>{seen=blob;return 'blob:image'}
+  h.api.configure({resolvePath:()=>({url:'http://host/fs/file?path=objects%2Fwebp'})})
+  const {button}=pathButton('/home/u/.dsh/attachments/v1/objects/ab/abcdef')
+  h.api.hydrate({querySelectorAll:()=>[button]})
+  await until(()=>button.dataset.chatImageLoaded==='1')
+  assert.equal(seen.type,'image/webp')
+  assert.equal(button.children[0].src,'blob:image')
+})

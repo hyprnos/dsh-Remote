@@ -7165,6 +7165,32 @@ async function fsList(req, res, url) {
   })
 }
 
+/** 无扩展名的图片对象（DSH 附件库的 objects/<hash>）只能按魔数判断类型。 */
+function fsSniffImageType(file) {
+  let fd
+  try {
+    fd = fs.openSync(file, 'r')
+    const head = Buffer.alloc(512)
+    const size = fs.readSync(fd, head, 0, head.length, 0)
+    const bytes = head.subarray(0, size)
+    if (size >= 8 && bytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return 'image/png'
+    if (size >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg'
+    if (size >= 6) {
+      const gif = bytes.subarray(0, 6).toString('latin1')
+      if (gif === 'GIF87a' || gif === 'GIF89a') return 'image/gif'
+    }
+    if (size >= 12 && bytes.subarray(0, 4).toString('latin1') === 'RIFF' && bytes.subarray(8, 12).toString('latin1') === 'WEBP') return 'image/webp'
+    if (size >= 2 && bytes[0] === 0x42 && bytes[1] === 0x4d) return 'image/bmp'
+    if (size >= 12 && bytes.subarray(4, 8).toString('latin1') === 'ftyp' && bytes.subarray(8, size).toString('latin1').includes('avif')) return 'image/avif'
+    const text = bytes.toString('utf8').replace(/^\uFEFF/, '').trimStart()
+    if (/^<svg(?:\s|>)/i.test(text) || (/^<\?xml/i.test(text) && /<svg[\s>]/i.test(text))) return 'image/svg+xml'
+  } catch {
+  } finally {
+    if (fd !== undefined) try { fs.closeSync(fd) } catch {}
+  }
+  return ''
+}
+
 async function fsFile(req, res, url) {
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     res.writeHead(405, { allow: 'GET, HEAD' })
@@ -7206,9 +7232,10 @@ async function fsFile(req, res, url) {
   }
 
   const ext = path.extname(checked.abs).toLowerCase()
+  const contentType = FS_MIME[ext] || fsSniffImageType(checked.abs) || 'application/octet-stream'
   cors(res)
   res.writeHead(range ? 206 : 200, {
-    'content-type': FS_MIME[ext] || 'application/octet-stream',
+    'content-type': contentType,
     'content-length': range ? range.end - range.start + 1 : st.size,
     'content-disposition': fsContentDisposition(path.basename(checked.abs)),
     'accept-ranges': 'bytes',

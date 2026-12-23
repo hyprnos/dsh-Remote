@@ -54,12 +54,59 @@
     button.removeAttribute?.('data-chat-image-progress')
     button.style?.removeProperty?.('--chat-image-progress')
   }
+  const IMAGE_BLOB_TYPES=/^image\/(?:png|jpeg|webp|gif|bmp|avif|svg\+xml)$/
+  // DSH's attachment store names objects by hash (no extension), so older gateways
+  // answer /fs/file with application/octet-stream. Sniff the magic bytes: the
+  // persistent cache requires an image/* blob and the decoder needs a real type.
+  function sniffImageType(bytes){
+    const n=bytes?.length||0
+    if(n>=8&&bytes[0]===0x89&&bytes[1]===0x50&&bytes[2]===0x4e&&bytes[3]===0x47&&bytes[4]===0x0d&&bytes[5]===0x0a&&bytes[6]===0x1a&&bytes[7]===0x0a)return 'image/png'
+    if(n>=3&&bytes[0]===0xff&&bytes[1]===0xd8&&bytes[2]===0xff)return 'image/jpeg'
+    if(n>=6&&bytes[0]===0x47&&bytes[1]===0x49&&bytes[2]===0x46&&bytes[3]===0x38&&(bytes[4]===0x37||bytes[4]===0x39)&&bytes[5]===0x61)return 'image/gif'
+    if(n>=12&&bytes[0]===0x52&&bytes[1]===0x49&&bytes[2]===0x46&&bytes[3]===0x46&&bytes[8]===0x57&&bytes[9]===0x45&&bytes[10]===0x42&&bytes[11]===0x50)return 'image/webp'
+    if(n>=2&&bytes[0]===0x42&&bytes[1]===0x4d)return 'image/bmp'
+    if(n>=12&&bytes[4]===0x66&&bytes[5]===0x74&&bytes[6]===0x79&&bytes[7]===0x70){
+      let brands=''
+      for(let i=8;i+4<=Math.min(n,32);i+=4)brands+=String.fromCharCode(bytes[i],bytes[i+1],bytes[i+2],bytes[i+3])
+      if(brands.includes('avif')||brands.includes('avis'))return 'image/avif'
+    }
+    let text=''
+    for(let i=0;i<Math.min(n,512);i++)text+=String.fromCharCode(bytes[i])
+    text=text.replace(/^\uFEFF/,'').trimStart()
+    if(/^<svg(?:\s|>)/i.test(text)||(/^<\?xml/i.test(text)&&/<svg[\s>]/i.test(text)))return 'image/svg+xml'
+    return ''
+  }
+  function declaredType(value){return String(value||'').split(';')[0].trim().toLowerCase()}
+  function headBytes(chunks,limit){
+    let total=0
+    for(const chunk of chunks){total+=chunk?.length||0;if(total>=limit)break}
+    const out=new Uint8Array(Math.min(limit,total))
+    let at=0
+    for(const chunk of chunks){
+      if(at>=out.length)break
+      if(!chunk?.length)continue
+      const take=Math.min(out.length-at,chunk.length)
+      out.set(chunk.subarray?chunk.subarray(0,take):chunk.slice(0,take),at)
+      at+=take
+    }
+    return out
+  }
+  async function retypeImageBlob(blob,type){
+    if(IMAGE_BLOB_TYPES.test(type))return blob
+    let sniffed=''
+    try{
+      if(typeof blob?.slice==='function'&&typeof blob.arrayBuffer==='function')
+        sniffed=sniffImageType(new Uint8Array(await blob.slice(0,512).arrayBuffer()))
+    }catch{}
+    return sniffed&&typeof root.Blob==='function'?new root.Blob([blob],{type:sniffed}):blob
+  }
   async function readImageBlob(response,report){
     const reader=response?.body?.getReader?.()
+    const headerType=declaredType(response?.headers?.get?.('content-type'))
     if(!reader||typeof root.Blob!=='function'){
       const blob=await response.blob()
       report(1)
-      return blob
+      return retypeImageBlob(blob,headerType||declaredType(blob?.type))
     }
     const total=Number(response.headers?.get?.('content-length'))||0
     const chunks=[];let received=0
@@ -71,8 +118,9 @@
       report(total?Math.min(1,received/total):null)
     }
     report(1)
-    const type=String(response.headers?.get?.('content-type')||'').split(';')[0]||'image/png'
-    return new root.Blob(chunks,{type})
+    const declared=headerType||'image/png'
+    if(IMAGE_BLOB_TYPES.test(declared))return new root.Blob(chunks,{type:declared})
+    return new root.Blob(chunks,{type:sniffImageType(headBytes(chunks,512))||declared})
   }
   // A blob may be undecodable (interrupted download persisted by an older build).
   // Drop that cached entry so the next attempt fetches it again instead of failing

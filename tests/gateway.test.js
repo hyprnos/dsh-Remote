@@ -903,6 +903,28 @@ test('Range：合法 bytes=0-9 返回 206，越界范围返回 416', async () =>
   assert.equal(body.error, 'range-not-satisfiable')
 })
 
+test('无扩展名的图片对象按魔数返回 Content-Type（DSH objects/<hash> 附件）', async () => {
+  const png = path.join(tmpRoot, '0d91fb1c448b91ede15656aa18109756e478a090c2cc7b2803fbf7c04c0e495b')
+  fs.writeFileSync(png, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]))
+  let res = await fetch(fsUrl('/fs/file', { path: png }), { headers: authHeaders() })
+  assert.equal(res.status, 200)
+  assert.equal(res.headers.get('content-type'), 'image/png')
+
+  const webp = path.join(tmpRoot, 'webp-object')
+  fs.writeFileSync(webp, Buffer.from('RIFF\0\0\0\0WEBPVP8 ', 'latin1'))
+  res = await fetch(fsUrl('/fs/file', { path: webp }), { headers: authHeaders() })
+  assert.equal(res.headers.get('content-type'), 'image/webp')
+
+  const unknown = path.join(tmpRoot, 'unknown-object')
+  fs.writeFileSync(unknown, Buffer.from([1, 2, 3, 4, 5, 6, 7, 8]))
+  res = await fetch(fsUrl('/fs/file', { path: unknown }), { headers: authHeaders() })
+  assert.equal(res.headers.get('content-type'), 'application/octet-stream')
+
+  // 已知扩展名的类型优先，不会被魔数改写。
+  res = await fetch(fsUrl('/fs/file', { path: path.join(tmpRoot, 'hello.txt') }), { headers: authHeaders() })
+  assert.match(res.headers.get('content-type'), /^text\/plain/)
+})
+
 test('文本预览：鉴权、扩展名白名单、大小限制与 Markdown 内容', async () => {
   const markdown = fsUrl('/fs/preview', { path: path.join(tmpRoot, 'preview.md') })
   assert.equal((await fetch(markdown)).status, 401)
